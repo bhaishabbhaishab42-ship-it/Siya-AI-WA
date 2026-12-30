@@ -16,13 +16,17 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class WhatsAppListener extends NotificationListenerService {
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
-    private String lastMsgText = "";
-    private long lastReplyTime = 0;
+    private String lastProcessedKey = "";
+    private volatile boolean isReplying = false;
 
     private void logStatus(SharedPreferences prefs, String msg) {
         prefs.edit().putString("last_log", msg).apply();
@@ -41,7 +45,7 @@ public class WhatsAppListener extends NotificationListenerService {
 
         SharedPreferences prefs = getSharedPreferences("SiyaPrefs", MODE_PRIVATE);
         if (!prefs.getBoolean("enabled", true)) {
-            logStatus(prefs, "Auto-Reply OFF hai");
+            logStatus(prefs, "STATUS: Auto-Reply OFF hai. Toggle ON karo.");
             return;
         }
 
@@ -54,7 +58,11 @@ public class WhatsAppListener extends NotificationListenerService {
 
         String apiKey = prefs.getString("apiKey", "").trim();
         if (apiKey.isEmpty()) {
-            logStatus(prefs, "Error: API Key khali hai");
+            logStatus(prefs, "PROBLEM: API Key khali hai.\nFIX: Google AI Studio se AIza... wali key paste karke SAVE SETTINGS dabao.");
+            return;
+        }
+        if (apiKey.startsWith("gsk_")) {
+            logStatus(prefs, "PROBLEM: Ye Groq ki key (gsk_...) hai, par code Gemini ka hai.\nFIX: Gemini ki AIza... wali key lagao.");
             return;
         }
 
@@ -68,36 +76,47 @@ public class WhatsAppListener extends NotificationListenerService {
 
         String sender = extras.getString(Notification.EXTRA_TITLE, "User");
 
-        // Strict duplicate & cooldown filter (1 msg = 1 reply only)
-        String currentKey = sender + ":" + message;
-        long now = System.currentTimeMillis();
-        if (currentKey.equals(lastMsgText) && (now - lastReplyTime) < 15000) {
-            return;
-        }
-        if ((now - lastReplyTime) < 4000) {
+        // STRICT 1 MSG = 1 REPLY (jab tak naya msg na aaye, dubara reply nahi degi)
+        String msgKey = sender + "|" + message + "|" + notification.when;
+        if (msgKey.equals(lastProcessedKey) || isReplying) {
             return;
         }
 
         Notification.Action replyAction = findReplyAction(notification);
-        if (replyAction == null) return;
-
-        lastMsgText = currentKey;
-        lastReplyTime = now;
-
-        String model = prefs.getString("model", "llama-3.3-70b-versatile").trim();
-        if (model.isEmpty() || model.startsWith("gemini")) {
-            model = "llama-3.3-70b-versatile";
+        if (replyAction == null) {
+            logStatus(prefs, "PROBLEM: '" + sender + "' ka msg mila par Reply button nahi mila.\nFIX: WhatsApp chat notification preview ON rakho.");
+            return;
         }
-        String prompt = prefs.getString("prompt", "Reply casually in 1-5 words.")
-                + "\n\nSTRICT RULE: Reply in ONLY 1 very short line (1 to 6 words max). No paragraphs.";
 
-        logStatus(prefs, "Calling Groq API for (" + sender + "): " + message);
+        lastProcessedKey = msgKey;
+        isReplying = true;
+
+        String model = prefs.getString("model", "gemini-2.5-flash").trim();
+        if (model.isEmpty() || model.startsWith("llama") || model.startsWith("models/")) {
+            model = "gemini-2.5-flash";
+            logStatus(prefs, "NOTE: Galat/khali model tha, auto-set: gemini-2.5-flash\nCalling API for (" + sender + "): " + message);
+        } else {
+            logStatus(prefs, "Calling Gemini (" + model + ") for (" + sender + "): " + message);
+        }
+
+        String prompt = prefs.getString("prompt", "Tum Siya ho, real ladki ki tarah 1-6 words me reply do.")
+                + "\n\nSTRICT RULES:"
+                + "\n- Sirf apna (Siya ka) 1 hi short WhatsApp reply dena (1 se 6 words)."
+                + "\n- Raj ko hamesha 'tum' bol ke baat karna."
+                + "\n- Kabhi Raj:/User:/Siya: ya next line/script mat likhna."
+                + "\n- Emoji agar lagana ho to sirf message ke END me 1-2 lagana, beech me bilkul nahi."
+                + "\n- Full stop (.) mat lagana.";
 
         String finalModel = model;
         executor.execute(() -> {
-            String reply = callGroq(prefs, apiKey, finalModel, prompt, message);
-            if (reply != null && !reply.isEmpty()) {
-                sendReply(prefs, replyAction, reply);
+            try {
+                String reply = callGeminiWithRetry(prefs, apiKey, finalModel, prompt, message);
+                if (reply != null && !reply.isEmpty()) {
+                    reply = cleanReplyAndMoveEmojisToEnd(reply);
+                    sendReply(prefs, replyAction, reply);
+                }
+            } finally {
+                isReplying = false;
             }
         });
     }
@@ -112,56 +131,115 @@ public class WhatsAppListener extends NotificationListenerService {
         return null;
     }
 
-    private String callGroq(SharedPreferences prefs, String apiKey, String model, String systemPrompt, String userMsg) {
-        try {
-            URL url = new URL("https://api.groq.com/openai/v1/chat/completions");
-            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-            conn.setRequestMethod("POST");
-            conn.setRequestProperty("Content-Type", "application/json");
-            conn.setRequestProperty("Authorization", "Bearer " + apiKey);
-            conn.setConnectTimeout(20000);
-            conn.setReadTimeout(30000);
-            conn.setDoOutput(true);
+    // Beech ke emojis hata ke sirf END mein lagata hai aur sirf 1 line rakhta hai
+    private String cleanReplyAndMoveEmojisToEnd(String raw) {
+        String text = raw.trim();
+        if (text.contains("\n")) {
+            text = text.split("\n")[0].trim();
+        }
+        text = text.replaceFirst("^(?i)(siya|reply|me|assistant)\\s*:\\s*", "").trim();
 
-            JSONArray messages = new JSONArray();
-            messages.put(new JSONObject().put("role", "system").put("content", systemPrompt));
-            messages.put(new JSONObject().put("role", "user").put("content", userMsg));
+        Pattern emojiPattern = Pattern.compile("[\\x{1F600}-\\x{1F64F}\\x{1F300}-\\x{1F5FF}\\x{1F680}-\\x{1F6FF}\\x{1F700}-\\x{1F77F}\\x{1F780}-\\x{1F7FF}\\x{1F800}-\\x{1F8FF}\\x{1F900}-\\x{1F9FF}\\x{1FA00}-\\x{1FA6F}\\x{1FA70}-\\x{1FAFF}\\x{2600}-\\x{26FF}\\x{2700}-\\x{27BF}]");
+        Matcher matcher = emojiPattern.matcher(text);
+        List<String> emojis = new ArrayList<>();
+        while (matcher.find()) {
+            if (emojis.size() < 2) emojis.add(matcher.group());
+        }
+        String textWithoutEmojis = matcher.replaceAll("").replaceAll("\\s+", " ").trim();
+        if (textWithoutEmojis.endsWith(".")) {
+            textWithoutEmojis = textWithoutEmojis.substring(0, textWithoutEmojis.length() - 1).trim();
+        }
 
-            JSONObject body = new JSONObject();
-            body.put("model", model);
-            body.put("messages", messages);
-            body.put("max_tokens", 35);
-            body.put("temperature", 0.85);
+        if (textWithoutEmojis.isEmpty()) {
+            return String.join("", emojis);
+        }
+        if (emojis.isEmpty()) {
+            return textWithoutEmojis;
+        }
+        return textWithoutEmojis + " " + String.join("", emojis);
+    }
 
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(body.toString().getBytes(StandardCharsets.UTF_8));
-            }
+    private String callGeminiWithRetry(SharedPreferences prefs, String apiKey, String model, String systemPrompt, String userMsg) {
+        int maxRetries = 3;
+        for (int attempt = 1; attempt <= maxRetries; attempt++) {
+            try {
+                String urlStr = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent";
+                URL url = new URL(urlStr);
+                HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("POST");
+                conn.setRequestProperty("Content-Type", "application/json");
+                conn.setRequestProperty("x-goog-api-key", apiKey);
+                conn.setConnectTimeout(25000);
+                conn.setReadTimeout(35000);
+                conn.setDoOutput(true);
 
-            int code = conn.getResponseCode();
-            InputStream stream = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
-            BufferedReader br = new BufferedReader(new InputStreamReader(stream));
-            StringBuilder sb = new StringBuilder();
-            String line;
-            while ((line = br.readLine()) != null) sb.append(line);
-            br.close();
+                JSONObject body = new JSONObject();
+                JSONObject part = new JSONObject().put("text", systemPrompt + "\n\nRaj: " + userMsg);
+                JSONObject content = new JSONObject().put("parts", new JSONArray().put(part));
+                body.put("contents", new JSONArray().put(content));
 
-            if (code != 200) {
-                String err = sb.toString();
-                if (err.length() > 160) err = err.substring(0, 160);
-                logStatus(prefs, "Groq Error " + code + ": " + err);
+                JSONObject genConfig = new JSONObject()
+                        .put("maxOutputTokens", 35)
+                        .put("temperature", 0.9)
+                        .put("stopSequences", new JSONArray().put("\n").put("Raj:").put("User:").put("Siya:"));
+                body.put("generationConfig", genConfig);
+
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+                }
+
+                int code = conn.getResponseCode();
+                InputStream stream = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
+                BufferedReader br = new BufferedReader(new InputStreamReader(stream));
+                StringBuilder sb = new StringBuilder();
+                String line;
+                while ((line = br.readLine()) != null) sb.append(line);
+                br.close();
+
+                if (code == 503 && attempt < maxRetries) {
+                    logStatus(prefs, "Server busy (503) — Retry " + (attempt + 1) + "/" + maxRetries + " chal raha hai...");
+                    Thread.sleep(2500);
+                    continue;
+                }
+
+                if (code != 200) {
+                    String hint;
+                    if (code == 400) {
+                        hint = "Model box me sirf 'gemini-2.5-flash' likho (bina space ya 'models/' ke).";
+                    } else if (code == 401 || code == 403) {
+                        hint = "API Key galat ya expire hai. Google AI Studio se AIza... key dubara daalo.";
+                    } else if (code == 404) {
+                        hint = "Model '" + model + "' nahi mila. FIX: Model box me 'gemini-2.5-flash' lagao.";
+                    } else if (code == 429) {
+                        hint = "Free limit khatam ho gayi (429). FIX: Thoda ruk ke try karo ya nayi key lagao.";
+                    } else if (code == 503) {
+                        hint = "Google server busy hai (503). FIX: 1-2 min ruk ke msg bhejo ya Groq switch karo.";
+                    } else {
+                        hint = "Response check karo: " + (sb.length() > 80 ? sb.substring(0, 80) : sb.toString());
+                    }
+                    logStatus(prefs, "PROBLEM (Error " + code + ")\nFIX: " + hint);
+                    return null;
+                }
+
+                JSONObject resp = new JSONObject(sb.toString());
+                return resp.getJSONArray("candidates")
+                        .getJSONObject(0)
+                        .getJSONObject("content")
+                        .getJSONArray("parts")
+                        .getJSONObject(0)
+                        .getString("text")
+                        .trim();
+            } catch (Exception e) {
+                if (attempt < maxRetries) {
+                    logStatus(prefs, "Network slow hai — Retry " + (attempt + 1) + "/" + maxRetries + "...");
+                    try { Thread.sleep(2500); } catch (InterruptedException ignored) {}
+                    continue;
+                }
+                logStatus(prefs, "PROBLEM: Internet/Network error (" + e.getMessage() + ")\nFIX: Net speed check karo (Airplane mode ON/OFF).");
                 return null;
             }
-
-            JSONObject resp = new JSONObject(sb.toString());
-            return resp.getJSONArray("choices")
-                .getJSONObject(0)
-                .getJSONObject("message")
-                .getString("content")
-                .trim();
-        } catch (Exception e) {
-            logStatus(prefs, "Exception: " + e.getMessage());
-            return null;
         }
+        return null;
     }
 
     private void sendReply(SharedPreferences prefs, Notification.Action action, String replyText) {
@@ -173,9 +251,9 @@ public class WhatsAppListener extends NotificationListenerService {
             }
             RemoteInput.addResultsToIntent(action.getRemoteInputs(), intent, bundle);
             action.actionIntent.send(this, 0, intent);
-            logStatus(prefs, "Reply sent: " + replyText);
+            logStatus(prefs, "SUCCESS: Reply sent -> " + replyText);
         } catch (Exception e) {
-            logStatus(prefs, "Send Error: " + e.getMessage());
+            logStatus(prefs, "PROBLEM: Reply send nahi ho paya (" + e.getMessage() + ")\nFIX: Notification Access OFF karke wapas ON karo.");
         }
     }
 }
