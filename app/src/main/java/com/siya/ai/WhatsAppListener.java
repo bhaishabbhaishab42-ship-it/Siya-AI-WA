@@ -37,7 +37,6 @@ public class WhatsAppListener extends NotificationListenerService {
         Notification notification = sbn.getNotification();
         if (notification == null) return;
 
-        // Summary notification skip karo (isme Reply button nahi hota)
         if ((notification.flags & Notification.FLAG_GROUP_SUMMARY) != 0) return;
 
         SharedPreferences prefs = getSharedPreferences("SiyaPrefs", MODE_PRIVATE);
@@ -90,7 +89,7 @@ public class WhatsAppListener extends NotificationListenerService {
         logStatus(prefs, "Calling API for (" + sender + "): " + message);
 
         executor.execute(() -> {
-            String reply = callGemini(prefs, apiKey, model, prompt, message);
+            String reply = callGeminiWithRetry(prefs, apiKey, model, prompt, message);
             if (reply != null && !reply.isEmpty()) {
                 sendReply(prefs, replyAction, reply);
             }
@@ -107,57 +106,72 @@ public class WhatsAppListener extends NotificationListenerService {
         return null;
     }
 
-    private String callGemini(SharedPreferences prefs, String apiKey, String model, String systemPrompt, String userMsg) {
-        try {
-            String urlStr = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent";
-            URL url = new URL(urlStr);
-            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-            conn.setRequestMethod("POST");
-            conn.setRequestProperty("Content-Type", "application/json");
-            conn.setRequestProperty("x-goog-api-key", apiKey);
-            conn.setConnectTimeout(30000);
-            conn.setReadTimeout(45000);
-            conn.setDoOutput(true);
+    private String callGeminiWithRetry(SharedPreferences prefs, String apiKey, String model, String systemPrompt, String userMsg) {
+        int maxRetries = 3;
+        for (int attempt = 1; attempt <= maxRetries; attempt++) {
+            try {
+                String urlStr = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent";
+                URL url = new URL(urlStr);
+                HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("POST");
+                conn.setRequestProperty("Content-Type", "application/json");
+                conn.setRequestProperty("x-goog-api-key", apiKey);
+                conn.setConnectTimeout(30000);
+                conn.setReadTimeout(45000);
+                conn.setDoOutput(true);
 
-            JSONObject body = new JSONObject();
-            JSONObject part = new JSONObject().put("text", systemPrompt + "\n\nUser: " + userMsg);
-            JSONObject content = new JSONObject().put("parts", new JSONArray().put(part));
-            body.put("contents", new JSONArray().put(content));
+                JSONObject body = new JSONObject();
+                JSONObject part = new JSONObject().put("text", systemPrompt + "\n\nUser: " + userMsg);
+                JSONObject content = new JSONObject().put("parts", new JSONArray().put(part));
+                body.put("contents", new JSONArray().put(content));
 
-            JSONObject genConfig = new JSONObject().put("maxOutputTokens", 100);
-            body.put("generationConfig", genConfig);
+                JSONObject genConfig = new JSONObject().put("maxOutputTokens", 100);
+                body.put("generationConfig", genConfig);
 
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(body.toString().getBytes(StandardCharsets.UTF_8));
-            }
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+                }
 
-            int code = conn.getResponseCode();
-            InputStream stream = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
-            BufferedReader br = new BufferedReader(new InputStreamReader(stream));
-            StringBuilder sb = new StringBuilder();
-            String line;
-            while ((line = br.readLine()) != null) sb.append(line);
-            br.close();
+                int code = conn.getResponseCode();
+                InputStream stream = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
+                BufferedReader br = new BufferedReader(new InputStreamReader(stream));
+                StringBuilder sb = new StringBuilder();
+                String line;
+                while ((line = br.readLine()) != null) sb.append(line);
+                br.close();
 
-            if (code != 200) {
-                String err = sb.toString();
-                if (err.length() > 160) err = err.substring(0, 160);
-                logStatus(prefs, "API Error " + code + ": " + err);
+                if (code == 503 && attempt < maxRetries) {
+                    logStatus(prefs, "Server busy (503). Retry " + (attempt + 1) + "/" + maxRetries + "...");
+                    Thread.sleep(2500);
+                    continue;
+                }
+
+                if (code != 200) {
+                    String err = sb.toString();
+                    if (err.length() > 160) err = err.substring(0, 160);
+                    logStatus(prefs, "API Error " + code + ": " + err);
+                    return null;
+                }
+
+                JSONObject resp = new JSONObject(sb.toString());
+                return resp.getJSONArray("candidates")
+                    .getJSONObject(0)
+                    .getJSONObject("content")
+                    .getJSONArray("parts")
+                    .getJSONObject(0)
+                    .getString("text")
+                    .trim();
+            } catch (Exception e) {
+                if (attempt < maxRetries) {
+                    logStatus(prefs, "Network slow. Retry " + (attempt + 1) + "/" + maxRetries + "...");
+                    try { Thread.sleep(2500); } catch (InterruptedException ignored) {}
+                    continue;
+                }
+                logStatus(prefs, "Exception: " + e.getMessage());
                 return null;
             }
-
-            JSONObject resp = new JSONObject(sb.toString());
-            return resp.getJSONArray("candidates")
-                .getJSONObject(0)
-                .getJSONObject("content")
-                .getJSONArray("parts")
-                .getJSONObject(0)
-                .getString("text")
-                .trim();
-        } catch (Exception e) {
-            logStatus(prefs, "Exception: " + e.getMessage());
-            return null;
         }
+        return null;
     }
 
     private void sendReply(SharedPreferences prefs, Notification.Action action, String replyText) {
