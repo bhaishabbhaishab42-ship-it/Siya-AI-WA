@@ -24,12 +24,19 @@ public class WhatsAppListener extends NotificationListenerService {
 
     @Override
     public void onNotificationPosted(StatusBarNotification sbn) {
-        if (!"com.whatsapp".equals(sbn.getPackageName()) && !"com.whatsapp.w4b".equals(sbn.getPackageName())) {
-            return;
-        }
+        String pkg = sbn.getPackageName();
+        boolean isWhatsApp = "com.whatsapp".equals(pkg);
+        boolean isBusiness = "com.whatsapp.w4b".equals(pkg);
+        if (!isWhatsApp && !isBusiness) return;
 
         SharedPreferences prefs = getSharedPreferences("SiyaPrefs", MODE_PRIVATE);
         if (!prefs.getBoolean("enabled", true)) return;
+
+        boolean isClone = sbn.getUser().hashCode() != 0;
+
+        if (isBusiness && !prefs.getBoolean("wa_business", false)) return;
+        if (isWhatsApp && isClone && !prefs.getBoolean("wa_clone", true)) return;
+        if (isWhatsApp && !isClone && !prefs.getBoolean("wa_normal", false)) return;
 
         String apiKey = prefs.getString("apiKey", "");
         if (apiKey.isEmpty()) return;
