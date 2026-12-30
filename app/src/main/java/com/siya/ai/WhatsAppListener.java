@@ -34,6 +34,12 @@ public class WhatsAppListener extends NotificationListenerService {
         boolean isBusiness = "com.whatsapp.w4b".equals(pkg);
         if (!isWhatsApp && !isBusiness) return;
 
+        Notification notification = sbn.getNotification();
+        if (notification == null) return;
+
+        // Summary notification skip karo (isme Reply button nahi hota)
+        if ((notification.flags & Notification.FLAG_GROUP_SUMMARY) != 0) return;
+
         SharedPreferences prefs = getSharedPreferences("SiyaPrefs", MODE_PRIVATE);
         if (!prefs.getBoolean("enabled", true)) {
             logStatus(prefs, "Auto-Reply OFF hai");
@@ -59,7 +65,6 @@ public class WhatsAppListener extends NotificationListenerService {
             return;
         }
 
-        Notification notification = sbn.getNotification();
         Bundle extras = notification.extras;
         if (extras == null) return;
 
@@ -79,10 +84,10 @@ public class WhatsAppListener extends NotificationListenerService {
             return;
         }
 
-        String model = prefs.getString("model", "gemini-2.5-flash-lite").trim();
+        String model = prefs.getString("model", "gemini-3.8-flash").trim();
         String prompt = prefs.getString("prompt", "Reply casually in 1-5 words.");
 
-        logStatus(prefs, "Calling API for: " + message);
+        logStatus(prefs, "Calling API for (" + sender + "): " + message);
 
         executor.execute(() -> {
             String reply = callGemini(prefs, apiKey, model, prompt, message);
