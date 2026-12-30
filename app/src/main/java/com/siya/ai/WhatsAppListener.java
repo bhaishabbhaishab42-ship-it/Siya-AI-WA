@@ -21,7 +21,8 @@ import java.util.concurrent.Executors;
 
 public class WhatsAppListener extends NotificationListenerService {
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
-    private String lastMessageKey = "";
+    private String lastMsgText = "";
+    private long lastReplyTime = 0;
 
     private void logStatus(SharedPreferences prefs, String msg) {
         prefs.edit().putString("last_log", msg).apply();
@@ -36,7 +37,6 @@ public class WhatsAppListener extends NotificationListenerService {
 
         Notification notification = sbn.getNotification();
         if (notification == null) return;
-
         if ((notification.flags & Notification.FLAG_GROUP_SUMMARY) != 0) return;
 
         SharedPreferences prefs = getSharedPreferences("SiyaPrefs", MODE_PRIVATE);
@@ -49,14 +49,8 @@ public class WhatsAppListener extends NotificationListenerService {
         boolean isClone = userHash != 0;
 
         if (isBusiness && !prefs.getBoolean("wa_business", false)) return;
-        if (isWhatsApp && isClone && !prefs.getBoolean("wa_clone", true)) {
-            logStatus(prefs, "Clone msg ignored (user=" + userHash + ")");
-            return;
-        }
-        if (isWhatsApp && !isClone && !prefs.getBoolean("wa_normal", false)) {
-            logStatus(prefs, "Normal WA msg ignored (user=" + userHash + ")");
-            return;
-        }
+        if (isWhatsApp && isClone && !prefs.getBoolean("wa_clone", true)) return;
+        if (isWhatsApp && !isClone && !prefs.getBoolean("wa_normal", false)) return;
 
         String apiKey = prefs.getString("apiKey", "").trim();
         if (apiKey.isEmpty()) {
@@ -73,23 +67,35 @@ public class WhatsAppListener extends NotificationListenerService {
         if (message.isEmpty()) return;
 
         String sender = extras.getString(Notification.EXTRA_TITLE, "User");
-        String msgKey = sender + ":" + message + ":" + notification.when;
-        if (msgKey.equals(lastMessageKey)) return;
-        lastMessageKey = msgKey;
 
-        Notification.Action replyAction = findReplyAction(notification);
-        if (replyAction == null) {
-            logStatus(prefs, "Msg mila (" + sender + ") par Reply button nahi mila");
+        // Strict duplicate & cooldown filter (1 msg = 1 reply only)
+        String currentKey = sender + ":" + message;
+        long now = System.currentTimeMillis();
+        if (currentKey.equals(lastMsgText) && (now - lastReplyTime) < 15000) {
+            return;
+        }
+        if ((now - lastReplyTime) < 4000) {
             return;
         }
 
-        String model = prefs.getString("model", "gemini-3.8-flash").trim();
-        String prompt = prefs.getString("prompt", "Reply casually in 1-5 words.");
+        Notification.Action replyAction = findReplyAction(notification);
+        if (replyAction == null) return;
 
-        logStatus(prefs, "Calling API for (" + sender + "): " + message);
+        lastMsgText = currentKey;
+        lastReplyTime = now;
 
+        String model = prefs.getString("model", "llama-3.3-70b-versatile").trim();
+        if (model.isEmpty() || model.startsWith("gemini")) {
+            model = "llama-3.3-70b-versatile";
+        }
+        String prompt = prefs.getString("prompt", "Reply casually in 1-5 words.")
+                + "\n\nSTRICT RULE: Reply in ONLY 1 very short line (1 to 6 words max). No paragraphs.";
+
+        logStatus(prefs, "Calling Groq API for (" + sender + "): " + message);
+
+        String finalModel = model;
         executor.execute(() -> {
-            String reply = callGeminiWithRetry(prefs, apiKey, model, prompt, message);
+            String reply = callGroq(prefs, apiKey, finalModel, prompt, message);
             if (reply != null && !reply.isEmpty()) {
                 sendReply(prefs, replyAction, reply);
             }
@@ -106,72 +112,56 @@ public class WhatsAppListener extends NotificationListenerService {
         return null;
     }
 
-    private String callGeminiWithRetry(SharedPreferences prefs, String apiKey, String model, String systemPrompt, String userMsg) {
-        int maxRetries = 3;
-        for (int attempt = 1; attempt <= maxRetries; attempt++) {
-            try {
-                String urlStr = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent";
-                URL url = new URL(urlStr);
-                HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-                conn.setRequestMethod("POST");
-                conn.setRequestProperty("Content-Type", "application/json");
-                conn.setRequestProperty("x-goog-api-key", apiKey);
-                conn.setConnectTimeout(30000);
-                conn.setReadTimeout(45000);
-                conn.setDoOutput(true);
+    private String callGroq(SharedPreferences prefs, String apiKey, String model, String systemPrompt, String userMsg) {
+        try {
+            URL url = new URL("https://api.groq.com/openai/v1/chat/completions");
+            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Authorization", "Bearer " + apiKey);
+            conn.setConnectTimeout(20000);
+            conn.setReadTimeout(30000);
+            conn.setDoOutput(true);
 
-                JSONObject body = new JSONObject();
-                JSONObject part = new JSONObject().put("text", systemPrompt + "\n\nUser: " + userMsg);
-                JSONObject content = new JSONObject().put("parts", new JSONArray().put(part));
-                body.put("contents", new JSONArray().put(content));
+            JSONArray messages = new JSONArray();
+            messages.put(new JSONObject().put("role", "system").put("content", systemPrompt));
+            messages.put(new JSONObject().put("role", "user").put("content", userMsg));
 
-                JSONObject genConfig = new JSONObject().put("maxOutputTokens", 100);
-                body.put("generationConfig", genConfig);
+            JSONObject body = new JSONObject();
+            body.put("model", model);
+            body.put("messages", messages);
+            body.put("max_tokens", 35);
+            body.put("temperature", 0.85);
 
-                try (OutputStream os = conn.getOutputStream()) {
-                    os.write(body.toString().getBytes(StandardCharsets.UTF_8));
-                }
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+            }
 
-                int code = conn.getResponseCode();
-                InputStream stream = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
-                BufferedReader br = new BufferedReader(new InputStreamReader(stream));
-                StringBuilder sb = new StringBuilder();
-                String line;
-                while ((line = br.readLine()) != null) sb.append(line);
-                br.close();
+            int code = conn.getResponseCode();
+            InputStream stream = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
+            BufferedReader br = new BufferedReader(new InputStreamReader(stream));
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = br.readLine()) != null) sb.append(line);
+            br.close();
 
-                if (code == 503 && attempt < maxRetries) {
-                    logStatus(prefs, "Server busy (503). Retry " + (attempt + 1) + "/" + maxRetries + "...");
-                    Thread.sleep(2500);
-                    continue;
-                }
-
-                if (code != 200) {
-                    String err = sb.toString();
-                    if (err.length() > 160) err = err.substring(0, 160);
-                    logStatus(prefs, "API Error " + code + ": " + err);
-                    return null;
-                }
-
-                JSONObject resp = new JSONObject(sb.toString());
-                return resp.getJSONArray("candidates")
-                    .getJSONObject(0)
-                    .getJSONObject("content")
-                    .getJSONArray("parts")
-                    .getJSONObject(0)
-                    .getString("text")
-                    .trim();
-            } catch (Exception e) {
-                if (attempt < maxRetries) {
-                    logStatus(prefs, "Network slow. Retry " + (attempt + 1) + "/" + maxRetries + "...");
-                    try { Thread.sleep(2500); } catch (InterruptedException ignored) {}
-                    continue;
-                }
-                logStatus(prefs, "Exception: " + e.getMessage());
+            if (code != 200) {
+                String err = sb.toString();
+                if (err.length() > 160) err = err.substring(0, 160);
+                logStatus(prefs, "Groq Error " + code + ": " + err);
                 return null;
             }
+
+            JSONObject resp = new JSONObject(sb.toString());
+            return resp.getJSONArray("choices")
+                .getJSONObject(0)
+                .getJSONObject("message")
+                .getString("content")
+                .trim();
+        } catch (Exception e) {
+            logStatus(prefs, "Exception: " + e.getMessage());
+            return null;
         }
-        return null;
     }
 
     private void sendReply(SharedPreferences prefs, Notification.Action action, String replyText) {
