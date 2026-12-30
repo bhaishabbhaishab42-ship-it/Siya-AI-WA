@@ -10,6 +10,7 @@ import android.service.notification.StatusBarNotification;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.BufferedReader;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
@@ -22,6 +23,10 @@ public class WhatsAppListener extends NotificationListenerService {
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private String lastMessageKey = "";
 
+    private void logStatus(SharedPreferences prefs, String msg) {
+        prefs.edit().putString("last_log", msg).apply();
+    }
+
     @Override
     public void onNotificationPosted(StatusBarNotification sbn) {
         String pkg = sbn.getPackageName();
@@ -30,16 +35,29 @@ public class WhatsAppListener extends NotificationListenerService {
         if (!isWhatsApp && !isBusiness) return;
 
         SharedPreferences prefs = getSharedPreferences("SiyaPrefs", MODE_PRIVATE);
-        if (!prefs.getBoolean("enabled", true)) return;
+        if (!prefs.getBoolean("enabled", true)) {
+            logStatus(prefs, "Auto-Reply OFF hai");
+            return;
+        }
 
-        boolean isClone = sbn.getUser().hashCode() != 0;
+        int userHash = sbn.getUser() != null ? sbn.getUser().hashCode() : 0;
+        boolean isClone = userHash != 0;
 
         if (isBusiness && !prefs.getBoolean("wa_business", false)) return;
-        if (isWhatsApp && isClone && !prefs.getBoolean("wa_clone", true)) return;
-        if (isWhatsApp && !isClone && !prefs.getBoolean("wa_normal", false)) return;
+        if (isWhatsApp && isClone && !prefs.getBoolean("wa_clone", true)) {
+            logStatus(prefs, "Clone msg ignored (user=" + userHash + ")");
+            return;
+        }
+        if (isWhatsApp && !isClone && !prefs.getBoolean("wa_normal", false)) {
+            logStatus(prefs, "Normal WA msg ignored (user=" + userHash + ")");
+            return;
+        }
 
-        String apiKey = prefs.getString("apiKey", "");
-        if (apiKey.isEmpty()) return;
+        String apiKey = prefs.getString("apiKey", "").trim();
+        if (apiKey.isEmpty()) {
+            logStatus(prefs, "Error: API Key khali hai");
+            return;
+        }
 
         Notification notification = sbn.getNotification();
         Bundle extras = notification.extras;
@@ -56,15 +74,20 @@ public class WhatsAppListener extends NotificationListenerService {
         lastMessageKey = msgKey;
 
         Notification.Action replyAction = findReplyAction(notification);
-        if (replyAction == null) return;
+        if (replyAction == null) {
+            logStatus(prefs, "Msg mila (" + sender + ") par Reply button nahi mila");
+            return;
+        }
 
-        String model = prefs.getString("model", "gemini-2.5-flash-lite");
+        String model = prefs.getString("model", "gemini-2.5-flash-lite").trim();
         String prompt = prefs.getString("prompt", "Reply casually in 1-5 words.");
 
+        logStatus(prefs, "Calling API for: " + message);
+
         executor.execute(() -> {
-            String reply = callGemini(apiKey, model, prompt, message);
+            String reply = callGemini(prefs, apiKey, model, prompt, message);
             if (reply != null && !reply.isEmpty()) {
-                sendReply(replyAction, reply);
+                sendReply(prefs, replyAction, reply);
             }
         });
     }
@@ -79,15 +102,16 @@ public class WhatsAppListener extends NotificationListenerService {
         return null;
     }
 
-    private String callGemini(String apiKey, String model, String systemPrompt, String userMsg) {
+    private String callGemini(SharedPreferences prefs, String apiKey, String model, String systemPrompt, String userMsg) {
         try {
-            String urlStr = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent?key=" + apiKey;
+            String urlStr = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent";
             URL url = new URL(urlStr);
             HttpURLConnection conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("POST");
             conn.setRequestProperty("Content-Type", "application/json");
-            conn.setConnectTimeout(10000);
-            conn.setReadTimeout(10000);
+            conn.setRequestProperty("x-goog-api-key", apiKey);
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(15000);
             conn.setDoOutput(true);
 
             JSONObject body = new JSONObject();
@@ -95,7 +119,7 @@ public class WhatsAppListener extends NotificationListenerService {
             JSONObject content = new JSONObject().put("parts", new JSONArray().put(part));
             body.put("contents", new JSONArray().put(content));
 
-            JSONObject genConfig = new JSONObject().put("maxOutputTokens", 50);
+            JSONObject genConfig = new JSONObject().put("maxOutputTokens", 100);
             body.put("generationConfig", genConfig);
 
             try (OutputStream os = conn.getOutputStream()) {
@@ -103,13 +127,19 @@ public class WhatsAppListener extends NotificationListenerService {
             }
 
             int code = conn.getResponseCode();
-            if (code != 200) return null;
-
-            BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream()));
+            InputStream stream = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
+            BufferedReader br = new BufferedReader(new InputStreamReader(stream));
             StringBuilder sb = new StringBuilder();
             String line;
             while ((line = br.readLine()) != null) sb.append(line);
             br.close();
+
+            if (code != 200) {
+                String err = sb.toString();
+                if (err.length() > 160) err = err.substring(0, 160);
+                logStatus(prefs, "API Error " + code + ": " + err);
+                return null;
+            }
 
             JSONObject resp = new JSONObject(sb.toString());
             return resp.getJSONArray("candidates")
@@ -120,11 +150,12 @@ public class WhatsAppListener extends NotificationListenerService {
                 .getString("text")
                 .trim();
         } catch (Exception e) {
+            logStatus(prefs, "Exception: " + e.getMessage());
             return null;
         }
     }
 
-    private void sendReply(Notification.Action action, String replyText) {
+    private void sendReply(SharedPreferences prefs, Notification.Action action, String replyText) {
         try {
             Intent intent = new Intent();
             Bundle bundle = new Bundle();
@@ -133,6 +164,9 @@ public class WhatsAppListener extends NotificationListenerService {
             }
             RemoteInput.addResultsToIntent(action.getRemoteInputs(), intent, bundle);
             action.actionIntent.send(this, 0, intent);
-        } catch (Exception ignored) {}
+            logStatus(prefs, "Reply sent: " + replyText);
+        } catch (Exception e) {
+            logStatus(prefs, "Send Error: " + e.getMessage());
+        }
     }
 }
