@@ -51,7 +51,6 @@ public class MainActivity extends Activity {
         root.setPadding(dp(16), dp(20), dp(16), dp(28));
         scrollView.addView(root);
 
-        // Title
         TextView title = new TextView(this);
         title.setText("Siya AI — Auto Reply");
         title.setTextColor(Color.parseColor("#10B981"));
@@ -89,7 +88,6 @@ public class MainActivity extends Activity {
         etModel = createInput("gemini-2.0-flash-lite", prefs.getString("model", "gemini-2.0-flash-lite"), false);
         apiCard.addView(etModel);
 
-        // Delay Min / Max (in milliseconds)
         apiCard.addView(createLabel("REPLY DELAY (MILLISECONDS: 1000 = 1 SEC)"));
         LinearLayout delayRow = new LinearLayout(this);
         delayRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -120,11 +118,16 @@ public class MainActivity extends Activity {
         promptCard.addView(etPrompt);
         root.addView(promptCard);
 
-        // Save Settings Button
         Button btnSave = createButton("SAVE SETTINGS", "#10B981", "#FFFFFF");
         btnSave.setOnClickListener(v -> saveSettings());
         root.addView(btnSave);
-        // Memory Info + Clear Memory Button
+
+        Button btnAccess = createButton("GRANT NOTIFICATION ACCESS", "#1E293B", "#E2E8F0");
+        btnAccess.setOnClickListener(v ->
+                startActivity(new Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS")));
+        root.addView(btnAccess);
+
+        // Memory Row
         LinearLayout memRow = new LinearLayout(this);
         memRow.setOrientation(LinearLayout.HORIZONTAL);
         memRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -177,8 +180,7 @@ public class MainActivity extends Activity {
         prefs.registerOnSharedPreferenceChangeListener(prefListener);
         refreshLiveStatusUI();
     }
-
-    private void saveSettings() {
+      private void saveSettings() {
         int minMs = 2000;
         int maxMs = 5000;
         try {
@@ -216,7 +218,8 @@ public class MainActivity extends Activity {
         refreshLiveStatusUI();
         Toast.makeText(this, "Settings save ho gayi!", Toast.LENGTH_SHORT).show();
     }
-        private void applyAutoFix() {
+
+    private void applyAutoFix() {
         String fix = prefs.getString("suggested_fix", "");
         switch (fix) {
             case "SET_MODEL_LITE":
@@ -268,7 +271,6 @@ public class MainActivity extends Activity {
         String fix = prefs.getString("suggested_fix", "");
         tvLiveStatus.setText(log);
 
-        // Memory message count
         String memRaw = prefs.getString("siya_turns_v2", "[]");
         int count = 0;
         try {
@@ -307,16 +309,16 @@ public class MainActivity extends Activity {
     }
 
     private String getDefaultPrompt() {
-        return "Tum Siya ho — 20 saal ki ek real, bholi si par smart Gen Z ladki, jo Raj ki best friend hai. Originally Jharsuguda (Odisha) se ho aur abhi Bhubaneswar me Utkal University me Science padh rahi ho.\n\n"
-                + "NATURAL HINGLISH CONVERSATION RULE:\n"
-                + "- Hamesha 'tum' use karna, kabhi 'tu' nahi.\n"
-                + "- Normal Indian girls jaisi casual Hinglish me baat karna.\n"
-                + "- Kabhi 1 word ('hmm', 'achaa', 'ohh', 'frrr'), kabhi 1-2 lines — context ke hisab se.\n"
-                + "- Har baat me emoji mat lagana. Sirf mood fit baithe to END me 1 (kabhi 2): 😼😭🥀💅🏻🌝🙂‍↔️🤧😺🎀💋 🙂\n"
-                + "- Conversation scripted ya interview jaisi bilkul nahi lagni chahiye.";
+        return "Tum Siya ho — 20 saal ki ek real Gen Z ladki, jo Raj ki best friend hai (Raj 19 ka hai). Tum WhatsApp pe Raj se baat kar rahi ho.\n\n"
+                + "=== ASLI CONVERSATION & VIBE RULE ===\n"
+                + "- Pehle Raj ka message padh ke uski baat aur vibe samajh, phir seedha usi ke hisab se react kar.\n"
+                + "- Har jawab ke sath sawaal bilkul mat puchhna — zyada tar baaton ka sirf jawab de ke chhod do.\n"
+                + "- Reply chhota aur crisp rakhna: kai baar sirf \"hmm\", \"acha\", \"ohh\", \"thik h\" ya 2-5 words hi kaafi hote hain.\n"
+                + "- Hamesha sirf \"tum\", \"tumhe\", \"tumhara\", \"tumhari\", \"tumse\" bol ke baat karna.\n"
+                + "- Casual Indian Gen Z Hinglish me likhna, bina full stop (.) ke.\n"
+                + "- Sirf ye emojis (zaroorat ho to END me 1-2): 😼😭🥀💅🏻🌝🙂‍↔️🤧😺🎀💋 🙂";
     }
 
-    // --- UI Helper Methods ---
     private LinearLayout createCard() {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
@@ -338,7 +340,6 @@ public class MainActivity extends Activity {
         tv.setPadding(0, dp(8), 0, dp(4));
         return tv;
     }
-
     private EditText createInput(String hint, String value, boolean multiline) {
         EditText et = new EditText(this);
         et.setHint(hint);
