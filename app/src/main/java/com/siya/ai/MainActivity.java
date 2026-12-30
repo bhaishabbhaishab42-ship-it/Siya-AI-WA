@@ -5,6 +5,7 @@ import android.content.SharedPreferences;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -28,7 +29,7 @@ public class MainActivity extends AppCompatActivity {
         TextView title = new TextView(this);
         title.setText("Siya AI - AutoResponder");
         title.setTextSize(22);
-        title.setPadding(0, 0, 0, 32);
+        title.setPadding(0, 0, 0, 24);
         layout.addView(title);
 
         Switch enableSwitch = new Switch(this);
@@ -36,6 +37,28 @@ public class MainActivity extends AppCompatActivity {
         enableSwitch.setChecked(prefs.getBoolean("enabled", true));
         enableSwitch.setPadding(0, 0, 0, 24);
         layout.addView(enableSwitch);
+
+        TextView waLabel = new TextView(this);
+        waLabel.setText("Kis WhatsApp pe reply karna hai?");
+        waLabel.setTextSize(15);
+        waLabel.setPadding(0, 8, 0, 8);
+        layout.addView(waLabel);
+
+        CheckBox cbNormal = new CheckBox(this);
+        cbNormal.setText("Normal WhatsApp");
+        cbNormal.setChecked(prefs.getBoolean("wa_normal", false));
+        layout.addView(cbNormal);
+
+        CheckBox cbClone = new CheckBox(this);
+        cbClone.setText("Clone / Dual WhatsApp");
+        cbClone.setChecked(prefs.getBoolean("wa_clone", true));
+        layout.addView(cbClone);
+
+        CheckBox cbBusiness = new CheckBox(this);
+        cbBusiness.setText("WhatsApp Business");
+        cbBusiness.setChecked(prefs.getBoolean("wa_business", false));
+        cbBusiness.setPadding(0, 0, 0, 24);
+        layout.addView(cbBusiness);
 
         EditText apiKeyInput = new EditText(this);
         apiKeyInput.setHint("Gemini API Key");
@@ -58,6 +81,9 @@ public class MainActivity extends AppCompatActivity {
         saveBtn.setOnClickListener(v -> {
             prefs.edit()
                 .putBoolean("enabled", enableSwitch.isChecked())
+                .putBoolean("wa_normal", cbNormal.isChecked())
+                .putBoolean("wa_clone", cbClone.isChecked())
+                .putBoolean("wa_business", cbBusiness.isChecked())
                 .putString("apiKey", apiKeyInput.getText().toString().trim())
                 .putString("model", modelInput.getText().toString().trim())
                 .putString("prompt", promptInput.getText().toString().trim())
