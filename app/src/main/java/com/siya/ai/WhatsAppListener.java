@@ -26,6 +26,8 @@ import java.util.regex.Pattern;
 public class WhatsAppListener extends NotificationListenerService {
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private String lastProcessedKey = "";
+    private String lastSentReply = "";
+    private long lastReplyTime = 0;
     private volatile boolean isReplying = false;
 
     private void logStatus(SharedPreferences prefs, String msg) {
@@ -58,11 +60,7 @@ public class WhatsAppListener extends NotificationListenerService {
 
         String apiKey = prefs.getString("apiKey", "").trim();
         if (apiKey.isEmpty()) {
-            logStatus(prefs, "PROBLEM: API Key khali hai.\nFIX: Google AI Studio se AIza... wali key paste karke SAVE SETTINGS dabao.");
-            return;
-        }
-        if (apiKey.startsWith("gsk_")) {
-            logStatus(prefs, "PROBLEM: Ye Groq ki key (gsk_...) hai, par code Gemini ka hai.\nFIX: Gemini ki AIza... wali key lagao.");
+            logStatus(prefs, "PROBLEM: API Key khali hai.\nFIX: Google AI Studio se key paste karke SAVE SETTINGS dabao.");
             return;
         }
 
@@ -76,28 +74,32 @@ public class WhatsAppListener extends NotificationListenerService {
 
         String sender = extras.getString(Notification.EXTRA_TITLE, "User");
 
-        // STRICT 1 MSG = 1 REPLY (jab tak naya msg na aaye, dubara reply nahi degi)
+        // 1. Khud ke sent reply ko ignore karo (self-loop band)
+        if (!lastSentReply.isEmpty() && message.equalsIgnoreCase(lastSentReply)) {
+            return;
+        }
+
+        // 2. STRICT 1 MSG = 1 REPLY + 10 sec cooldown
         String msgKey = sender + "|" + message + "|" + notification.when;
-        if (msgKey.equals(lastProcessedKey) || isReplying) {
+        long now = System.currentTimeMillis();
+        if (msgKey.equals(lastProcessedKey) || isReplying || (now - lastReplyTime) < 10000) {
             return;
         }
 
         Notification.Action replyAction = findReplyAction(notification);
         if (replyAction == null) {
-            logStatus(prefs, "PROBLEM: '" + sender + "' ka msg mila par Reply button nahi mila.\nFIX: WhatsApp chat notification preview ON rakho.");
+            logStatus(prefs, "PROBLEM: '" + sender + "' ka msg mila par Reply button nahi mila.\nFIX: WhatsApp notification preview ON rakho.");
             return;
         }
 
         lastProcessedKey = msgKey;
         isReplying = true;
 
-        String model = prefs.getString("model", "gemini-2.5-flash").trim();
+        String model = prefs.getString("model", "gemini-2.0-flash-lite").trim();
         if (model.isEmpty() || model.startsWith("llama") || model.startsWith("models/")) {
-            model = "gemini-2.5-flash";
-            logStatus(prefs, "NOTE: Galat/khali model tha, auto-set: gemini-2.5-flash\nCalling API for (" + sender + "): " + message);
-        } else {
-            logStatus(prefs, "Calling Gemini (" + model + ") for (" + sender + "): " + message);
+            model = "gemini-2.0-flash-lite";
         }
+        logStatus(prefs, "Calling Gemini (" + model + ") for (" + sender + "): " + message);
 
         String prompt = prefs.getString("prompt", "Tum Siya ho, real ladki ki tarah 1-6 words me reply do.")
                 + "\n\nSTRICT RULES:"
@@ -131,7 +133,6 @@ public class WhatsAppListener extends NotificationListenerService {
         return null;
     }
 
-    // Beech ke emojis hata ke sirf END mein lagata hai aur sirf 1 line rakhta hai
     private String cleanReplyAndMoveEmojisToEnd(String raw) {
         String text = raw.trim();
         if (text.contains("\n")) {
@@ -197,26 +198,19 @@ public class WhatsAppListener extends NotificationListenerService {
                 br.close();
 
                 if (code == 503 && attempt < maxRetries) {
-                    logStatus(prefs, "Server busy (503) — Retry " + (attempt + 1) + "/" + maxRetries + " chal raha hai...");
+                    logStatus(prefs, "Server busy (503) — Retry " + (attempt + 1) + "/" + maxRetries + "...");
                     Thread.sleep(2500);
                     continue;
                 }
 
                 if (code != 200) {
-                    String hint;
-                    if (code == 400) {
-                        hint = "Model box me sirf 'gemini-2.5-flash' likho (bina space ya 'models/' ke).";
-                    } else if (code == 401 || code == 403) {
-                        hint = "API Key galat ya expire hai. Google AI Studio se AIza... key dubara daalo.";
-                    } else if (code == 404) {
-                        hint = "Model '" + model + "' nahi mila. FIX: Model box me 'gemini-2.5-flash' lagao.";
-                    } else if (code == 429) {
-                        hint = "Free limit khatam ho gayi (429). FIX: Thoda ruk ke try karo ya nayi key lagao.";
-                    } else if (code == 503) {
-                        hint = "Google server busy hai (503). FIX: 1-2 min ruk ke msg bhejo ya Groq switch karo.";
-                    } else {
-                        hint = "Response check karo: " + (sb.length() > 80 ? sb.substring(0, 80) : sb.toString());
-                    }
+                    String hint = (code == 404)
+                            ? "Model '" + model + "' nahi mila. Dusra model try karo."
+                            : (code == 401 || code == 403)
+                            ? "API Key galat hai. Dubara check karo."
+                            : (code == 429)
+                            ? "Free limit hit (429). Thoda ruk ke try karo."
+                            : "Error " + code + " aaya hai.";
                     logStatus(prefs, "PROBLEM (Error " + code + ")\nFIX: " + hint);
                     return null;
                 }
@@ -231,11 +225,10 @@ public class WhatsAppListener extends NotificationListenerService {
                         .trim();
             } catch (Exception e) {
                 if (attempt < maxRetries) {
-                    logStatus(prefs, "Network slow hai — Retry " + (attempt + 1) + "/" + maxRetries + "...");
                     try { Thread.sleep(2500); } catch (InterruptedException ignored) {}
                     continue;
                 }
-                logStatus(prefs, "PROBLEM: Internet/Network error (" + e.getMessage() + ")\nFIX: Net speed check karo (Airplane mode ON/OFF).");
+                logStatus(prefs, "PROBLEM: Network error (" + e.getMessage() + ")");
                 return null;
             }
         }
@@ -246,14 +239,18 @@ public class WhatsAppListener extends NotificationListenerService {
         try {
             Intent intent = new Intent();
             Bundle bundle = new Bundle();
-            for (RemoteInput input : action.getRemoteInputs()) {
+                        for (RemoteInput input : action.getRemoteInputs()) {
                 bundle.putCharSequence(input.getResultKey(), replyText);
             }
             RemoteInput.addResultsToIntent(action.getRemoteInputs(), intent, bundle);
             action.actionIntent.send(this, 0, intent);
+
+            // Sent reply save karo taaki khud se baat na kare
+            lastSentReply = replyText.trim();
+            lastReplyTime = System.currentTimeMillis();
             logStatus(prefs, "SUCCESS: Reply sent -> " + replyText);
         } catch (Exception e) {
-            logStatus(prefs, "PROBLEM: Reply send nahi ho paya (" + e.getMessage() + ")\nFIX: Notification Access OFF karke wapas ON karo.");
+            logStatus(prefs, "PROBLEM: Reply send nahi ho paya (" + e.getMessage() + ")");
         }
     }
 }
