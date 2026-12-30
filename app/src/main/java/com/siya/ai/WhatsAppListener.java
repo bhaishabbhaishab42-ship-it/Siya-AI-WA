@@ -16,15 +16,23 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.Date;
 import java.util.List;
+import java.util.Locale;
+import java.util.Random;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class WhatsAppListener extends NotificationListenerService {
+    private static final int MAX_MEMORY_MESSAGES = 120; // Long-term chat memory
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final Random random = new Random();
+
     private String lastProcessedKey = "";
     private String lastSentReply = "";
     private long lastReplyTime = 0;
@@ -32,6 +40,42 @@ public class WhatsAppListener extends NotificationListenerService {
 
     private void logStatus(SharedPreferences prefs, String msg) {
         prefs.edit().putString("last_log", msg).apply();
+    }
+
+    // Current Date, Day, Year, Exact Time & Time Slot (subah/dopahar/sham/raat/late night)
+    private String getLiveTimeContext() {
+        Calendar cal = Calendar.getInstance();
+        int hour = cal.get(Calendar.HOUR_OF_DAY);
+        String slot;
+        if (hour >= 5 && hour < 12) slot = "subah (morning)";
+        else if (hour >= 12 && hour < 16) slot = "dopahar (afternoon)";
+        else if (hour >= 16 && hour < 20) slot = "sham (evening)";
+        else if (hour >= 20 && hour < 24) slot = "raat (night)";
+        else slot = "late night (so jaane ka time)";
+
+        SimpleDateFormat sdf = new SimpleDateFormat("EEEE, dd MMMM yyyy, hh:mm a", Locale.ENGLISH);
+        return sdf.format(new Date()) + " | Abhi " + slot + " chal rahi hai";
+    }
+
+    // Persistent Memory Load (app restart pe bhi yaad rahega)
+    private JSONArray loadMemory(SharedPreferences prefs) {
+        String raw = prefs.getString("siya_memory_v1", "[]");
+        try {
+            return new JSONArray(raw);
+        } catch (Exception e) {
+            return new JSONArray();
+        }
+    }
+
+    private void saveMemory(SharedPreferences prefs, JSONArray memory, String userMsg, String siyaReply) {
+        try {
+            memory.put("Raj: " + userMsg);
+            memory.put("Siya: " + siyaReply);
+            while (memory.length() > MAX_MEMORY_MESSAGES) {
+                memory.remove(0);
+            }
+            prefs.edit().putString("siya_memory_v1", memory.toString()).apply();
+        } catch (Exception ignored) {}
     }
 
     @Override
@@ -74,11 +118,10 @@ public class WhatsAppListener extends NotificationListenerService {
 
         String sender = extras.getString(Notification.EXTRA_TITLE, "User");
 
-        // 1. Khud ke sent reply ko ignore karo (self-loop band)
+        // 1. Apna khud ka sent reply ignore karo (self-loop band)
         if (!lastSentReply.isEmpty() && message.equalsIgnoreCase(lastSentReply)) {
             return;
         }
-
         // 2. STRICT 1 MSG = 1 REPLY + 10 sec cooldown
         String msgKey = sender + "|" + message + "|" + notification.when;
         long now = System.currentTimeMillis();
@@ -99,23 +142,24 @@ public class WhatsAppListener extends NotificationListenerService {
         if (model.isEmpty() || model.startsWith("llama") || model.startsWith("models/")) {
             model = "gemini-2.0-flash-lite";
         }
-        logStatus(prefs, "Calling Gemini (" + model + ") for (" + sender + "): " + message);
+        logStatus(prefs, "Soch rahi hai (" + model + ")... msg: " + message);
 
-        String prompt = prefs.getString("prompt", "Tum Siya ho, real ladki ki tarah 1-6 words me reply do.")
-                + "\n\nSTRICT RULES:"
-                + "\n- Sirf apna (Siya ka) 1 hi short WhatsApp reply dena (1 se 6 words)."
-                + "\n- Raj ko hamesha 'tum' bol ke baat karna."
-                + "\n- Kabhi Raj:/User:/Siya: ya next line/script mat likhna."
-                + "\n- Emoji agar lagana ho to sirf message ke END me 1-2 lagana, beech me bilkul nahi."
-                + "\n- Full stop (.) mat lagana.";
-
+        String basePrompt = prefs.getString("prompt", "Tum Siya ho, real ladki ki tarah 1-6 words me reply do.");
         String finalModel = model;
+
         executor.execute(() -> {
             try {
-                String reply = callGeminiWithRetry(prefs, apiKey, finalModel, prompt, message);
+                String reply = callGeminiWithRetry(prefs, apiKey, finalModel, basePrompt, message);
                 if (reply != null && !reply.isEmpty()) {
                     reply = cleanReplyAndMoveEmojisToEnd(reply);
-                    sendReply(prefs, replyAction, reply);
+
+                    // Real human typing delay (3 se 8 second random)
+                    int delayMs = 3000 + random.nextInt(5000);
+                    try {
+                        Thread.sleep(delayMs);
+                    } catch (InterruptedException ignored) {}
+
+                    sendReply(prefs, replyAction, reply, delayMs);
                 }
             } finally {
                 isReplying = false;
@@ -151,17 +195,40 @@ public class WhatsAppListener extends NotificationListenerService {
             textWithoutEmojis = textWithoutEmojis.substring(0, textWithoutEmojis.length() - 1).trim();
         }
 
-        if (textWithoutEmojis.isEmpty()) {
-            return String.join("", emojis);
-        }
-        if (emojis.isEmpty()) {
-            return textWithoutEmojis;
-        }
+        if (textWithoutEmojis.isEmpty()) return String.join("", emojis);
+        if (emojis.isEmpty()) return textWithoutEmojis;
         return textWithoutEmojis + " " + String.join("", emojis);
     }
 
     private String callGeminiWithRetry(SharedPreferences prefs, String apiKey, String model, String systemPrompt, String userMsg) {
         int maxRetries = 3;
+        JSONArray memory = loadMemory(prefs);
+
+        StringBuilder historyBlock = new StringBuilder();
+        try {
+            for (int i = 0; i < memory.length(); i++) {
+                historyBlock.append(memory.getString(i)).append("\n");
+            }
+        } catch (Exception ignored) {}
+
+        String timeContext = getLiveTimeContext();
+        String antiRepeat = lastSentReply.isEmpty()
+                ? ""
+                : "\n(Ye exact reply dubara mat dena: \"" + lastSentReply + "\")";
+
+        String fullPrompt = systemPrompt
+                + "\n\n=== LIVE TIME & DATE ===\n" + timeContext
+                + " (Agar koi festival/special day ho to naturally uska zikar kar sakti ho.)"
+                + "\n\n=== STRICT OUTPUT RULE ==="
+                + "\n- Sirf apna (Siya ka) 1 hi short WhatsApp reply dena (1 se 6 words)."
+                + "\n- Raj ko hamesha 'tum' bol ke baat karna."
+                + "\n- Kabhi Raj:/User:/Siya: ya next line/script mat likhna."
+                + "\n- Emoji sirf message ke END me 1-2 lagana (beech me kabhi nahi)."
+                + "\n- Full stop (.) mat lagana."
+                + "\n\n=== PURANI CHAT MEMORY (" + memory.length() + " msgs) ===\n" + historyBlock.toString()
+                + "Raj: " + userMsg
+                + antiRepeat
+                + "\nSiya:";
         for (int attempt = 1; attempt <= maxRetries; attempt++) {
             try {
                 String urlStr = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent";
@@ -175,13 +242,14 @@ public class WhatsAppListener extends NotificationListenerService {
                 conn.setDoOutput(true);
 
                 JSONObject body = new JSONObject();
-                JSONObject part = new JSONObject().put("text", systemPrompt + "\n\nRaj: " + userMsg);
+                JSONObject part = new JSONObject().put("text", fullPrompt);
                 JSONObject content = new JSONObject().put("parts", new JSONArray().put(part));
                 body.put("contents", new JSONArray().put(content));
 
                 JSONObject genConfig = new JSONObject()
-                        .put("maxOutputTokens", 35)
-                        .put("temperature", 0.9)
+                        .put("maxOutputTokens", 40)
+                        .put("temperature", 1.1)
+                        .put("topP", 0.95)
                         .put("stopSequences", new JSONArray().put("\n").put("Raj:").put("User:").put("Siya:"));
                 body.put("generationConfig", genConfig);
 
@@ -216,13 +284,17 @@ public class WhatsAppListener extends NotificationListenerService {
                 }
 
                 JSONObject resp = new JSONObject(sb.toString());
-                return resp.getJSONArray("candidates")
+                String replyText = resp.getJSONArray("candidates")
                         .getJSONObject(0)
                         .getJSONObject("content")
                         .getJSONArray("parts")
                         .getJSONObject(0)
                         .getString("text")
                         .trim();
+
+                // Permanent memory mein save karo
+                saveMemory(prefs, memory, userMsg, replyText);
+                return replyText;
             } catch (Exception e) {
                 if (attempt < maxRetries) {
                     try { Thread.sleep(2500); } catch (InterruptedException ignored) {}
@@ -235,20 +307,19 @@ public class WhatsAppListener extends NotificationListenerService {
         return null;
     }
 
-    private void sendReply(SharedPreferences prefs, Notification.Action action, String replyText) {
+    private void sendReply(SharedPreferences prefs, Notification.Action action, String replyText, int delayMs) {
         try {
             Intent intent = new Intent();
             Bundle bundle = new Bundle();
-                        for (RemoteInput input : action.getRemoteInputs()) {
+            for (RemoteInput input : action.getRemoteInputs()) {
                 bundle.putCharSequence(input.getResultKey(), replyText);
             }
             RemoteInput.addResultsToIntent(action.getRemoteInputs(), intent, bundle);
             action.actionIntent.send(this, 0, intent);
 
-            // Sent reply save karo taaki khud se baat na kare
             lastSentReply = replyText.trim();
             lastReplyTime = System.currentTimeMillis();
-            logStatus(prefs, "SUCCESS: Reply sent -> " + replyText);
+            logStatus(prefs, "SUCCESS (" + (delayMs / 1000.0) + "s delay): " + replyText);
         } catch (Exception e) {
             logStatus(prefs, "PROBLEM: Reply send nahi ho paya (" + e.getMessage() + ")");
         }
