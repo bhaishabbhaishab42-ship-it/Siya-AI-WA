@@ -15,11 +15,14 @@ import android.widget.Toast;
 import androidx.appcompat.app.AppCompatActivity;
 
 public class MainActivity extends AppCompatActivity {
+    private TextView statusText;
+    private SharedPreferences prefs;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        SharedPreferences prefs = getSharedPreferences("SiyaPrefs", MODE_PRIVATE);
+        prefs = getSharedPreferences("SiyaPrefs", MODE_PRIVATE);
 
         ScrollView scroll = new ScrollView(this);
         LinearLayout layout = new LinearLayout(this);
@@ -99,7 +102,21 @@ public class MainActivity extends AppCompatActivity {
         );
         layout.addView(permBtn);
 
+        statusText = new TextView(this);
+        statusText.setPadding(0, 32, 0, 16);
+        statusText.setTextSize(13);
+        statusText.setText("Status: " + prefs.getString("last_log", "Waiting for message..."));
+        layout.addView(statusText);
+
         scroll.addView(layout);
         setContentView(scroll);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (statusText != null && prefs != null) {
+            statusText.setText("Status: " + prefs.getString("last_log", "Waiting for message..."));
+        }
     }
 }
