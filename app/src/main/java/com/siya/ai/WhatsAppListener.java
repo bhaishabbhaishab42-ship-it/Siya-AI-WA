@@ -115,8 +115,8 @@ public class WhatsAppListener extends NotificationListenerService {
             conn.setRequestMethod("POST");
             conn.setRequestProperty("Content-Type", "application/json");
             conn.setRequestProperty("x-goog-api-key", apiKey);
-            conn.setConnectTimeout(15000);
-            conn.setReadTimeout(15000);
+            conn.setConnectTimeout(30000);
+            conn.setReadTimeout(45000);
             conn.setDoOutput(true);
 
             JSONObject body = new JSONObject();
