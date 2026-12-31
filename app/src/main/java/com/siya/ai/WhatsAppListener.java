@@ -72,7 +72,8 @@ public class WhatsAppListener extends NotificationListenerService {
         } catch (Exception ignored) {}
     }
 
-    private String getLiveTimeContext() {
+    // Exact 24-hour slot check + first_msg_in_slot taaki baar-baar time na sunaye
+    private String getLiveTimeContext(SharedPreferences prefs) {
         Calendar cal = Calendar.getInstance();
         int hour = cal.get(Calendar.HOUR_OF_DAY);
         String slot;
@@ -82,8 +83,14 @@ public class WhatsAppListener extends NotificationListenerService {
         else if (hour >= 20 && hour < 24) slot = "raat";
         else slot = "late night";
 
-        SimpleDateFormat sdf = new SimpleDateFormat("EEEE, dd MMM yyyy, hh:mm a", Locale.ENGLISH);
-        return sdf.format(new Date()) + " (" + slot + ")";
+        String lastSlot = prefs.getString("last_time_slot", "");
+        boolean isFirstMsgInSlot = !slot.equals(lastSlot);
+        if (isFirstMsgInSlot) {
+            prefs.edit().putString("last_time_slot", slot).apply();
+        }
+
+        SimpleDateFormat sdf = new SimpleDateFormat("EEEE dd MMM yyyy hh:mm a", Locale.ENGLISH);
+        return sdf.format(new Date()) + " | slot=" + slot + " | first_msg_in_slot=" + isFirstMsgInSlot;
     }
 
     private JSONArray loadMemoryTurns(SharedPreferences prefs) {
@@ -94,7 +101,8 @@ public class WhatsAppListener extends NotificationListenerService {
             return new JSONArray();
         }
     }
-private void saveMemoryTurn(SharedPreferences prefs, JSONArray turns, String userMsg, String siyaReply) {
+
+    private void saveMemoryTurn(SharedPreferences prefs, JSONArray turns, String userMsg, String siyaReply) {
         try {
             JSONObject userTurn = new JSONObject()
                     .put("role", "user")
@@ -112,7 +120,6 @@ private void saveMemoryTurn(SharedPreferences prefs, JSONArray turns, String use
             prefs.edit().putString(KEY_MEMORY, turns.toString()).apply();
         } catch (Exception ignored) {}
     }
-
     @Override
     public void onNotificationPosted(StatusBarNotification sbn) {
         String pkg = sbn.getPackageName();
@@ -220,6 +227,7 @@ private void saveMemoryTurn(SharedPreferences prefs, JSONArray turns, String use
         return null;
     }
 
+    // Comma (,), Full stop (.) auto-delete + Emoji END me + Tu -> Tum filter
     private String cleanReply(String raw) {
         String text = raw.trim().replaceAll("\\n+", " ");
         text = text.replaceFirst("^(?i)(siya|reply|me|assistant)\\s*:\\s*", "").trim();
@@ -230,11 +238,9 @@ private void saveMemoryTurn(SharedPreferences prefs, JSONArray turns, String use
         while (matcher.find()) {
             if (emojis.size() < 2) emojis.add(matcher.group());
         }
-        String textWithoutEmojis = matcher.replaceAll("").replaceAll("\\s+", " ").trim();
-        if (textWithoutEmojis.endsWith(".")) {
-            textWithoutEmojis = textWithoutEmojis.substring(0, textWithoutEmojis.length() - 1).trim();
-        }
-               // Tu -> Tum auto-filter
+        String textWithoutEmojis = matcher.replaceAll("").replace(",", " ").replace(".", "").replaceAll("\\s+", " ").trim();
+
+        // Tu -> Tum auto-filter
         textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)tu\\b", "tum");
         textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)tera\\b", "tumhara");
         textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)teri\\b", "tumhari");
@@ -260,7 +266,7 @@ private void saveMemoryTurn(SharedPreferences prefs, JSONArray turns, String use
                     .put("parts", new JSONArray().put(new JSONObject().put("text", userMsg))));
         } catch (Exception ignored) {}
 
-        String fullSystemInstruction = systemPrompt + "\n\n[Live time: " + getLiveTimeContext() + "]";
+        String fullSystemInstruction = systemPrompt + "\n\n[Live time: " + getLiveTimeContext(prefs) + "]";
 
         for (int attempt = 1; attempt <= maxRetries; attempt++) {
             try {
@@ -284,6 +290,19 @@ private void saveMemoryTurn(SharedPreferences prefs, JSONArray turns, String use
                         .put("temperature", 0.7)
                         .put("topP", 0.9);
                 body.put("generationConfig", genConfig);
+
+                // Relaxed safetySettings taaki teasing/bold banter faltu block na ho
+                JSONArray safety = new JSONArray();
+                String[] cats = {
+                        "HARM_CATEGORY_HARASSMENT",
+                        "HARM_CATEGORY_HATE_SPEECH",
+                        "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+                        "HARM_CATEGORY_DANGEROUS_CONTENT"
+                };
+                for (String c : cats) {
+                    safety.put(new JSONObject().put("category", c).put("threshold", "BLOCK_ONLY_HIGH"));
+                }
+                body.put("safetySettings", safety);
 
                 try (OutputStream os = conn.getOutputStream()) {
                     os.write(body.toString().getBytes(StandardCharsets.UTF_8));
@@ -338,7 +357,6 @@ private void saveMemoryTurn(SharedPreferences prefs, JSONArray turns, String use
         }
         return null;
     }
-
     private void sendReply(SharedPreferences prefs, Notification.Action action, String replyText, int delayMs) {
         try {
             Intent intent = new Intent();
