@@ -34,10 +34,10 @@ import java.util.regex.Pattern;
 public class WhatsAppListener extends NotificationListenerService {
     private static final String PREFS_NAME = "SiyaPrefs";
     private static final String KEY_MEMORY = "siya_turns_v2";
-    private static final int MAX_MEMORY_TURNS = 120;
+    private static final int MAX_MEMORY_TURNS = 100;
 
-    // Sirf 1 baar follow-up: 25 second baad agar reply na aaye to
-    private static final long FOLLOWUP_DELAY_MS = 25 * 1000L;
+    // 40-second one-time follow-up
+    private static final long FOLLOWUP_DELAY_MS = 40 * 1000L;
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
@@ -46,10 +46,13 @@ public class WhatsAppListener extends NotificationListenerService {
     private String lastProcessedKey = "";
     private String lastSentReply = "";
     private long lastReplyTime = 0;
+    private volatile long lastUserMsgTime = 0;
+
     private volatile boolean isReplying = false;
+    private volatile boolean isSendingFollowUp = false;
+    private volatile boolean followUpSent = false;
 
     private Notification.Action lastReplyAction = null;
-    private boolean followUpSent = false; // True hote hi dobara follow-up nahi bhejegi
 
     private void logStatus(SharedPreferences prefs, String msg, String errorCode, String suggestedFix) {
         String time = new SimpleDateFormat("HH:mm:ss", Locale.ENGLISH).format(new Date());
@@ -94,11 +97,11 @@ public class WhatsAppListener extends NotificationListenerService {
             try {
                 checkAndSendFollowUp();
             } catch (Exception ignored) {}
-        }, 5, 5, TimeUnit.SECONDS); // Har 5 sec me check karega
+        }, 5, 5, TimeUnit.SECONDS);
     }
 
     private void checkAndSendFollowUp() {
-        if (isReplying || lastReplyAction == null || lastReplyTime == 0 || followUpSent) return;
+        if (isReplying || isSendingFollowUp || lastReplyAction == null || lastReplyTime == 0 || followUpSent) return;
 
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         if (!prefs.getBoolean("enabled", true)) return;
@@ -109,32 +112,36 @@ public class WhatsAppListener extends NotificationListenerService {
         long elapsed = System.currentTimeMillis() - lastReplyTime;
         if (elapsed < FOLLOWUP_DELAY_MS) return;
 
-        followUpSent = true; // Lock: dubara 'kidhr gye' nahi bhejegi jab tak Raj naya msg na bheje
-        isReplying = true;
+        final long scheduledAt = lastUserMsgTime;
+        isSendingFollowUp = true;
 
         String model = prefs.getString("model", "gemini-2.0-flash-lite").trim();
         String basePrompt = prefs.getString("prompt", "Tum Siya ho.");
-        String trigger = "[SYSTEM: Raj ne 25 second se reply nahi diya. Ek chhota natural follow-up bhejo jaise 'kidhr gye' ya usi baat se juda ek short msg. Sirf 1 short msg, koi extra explanation nahi.]";
+        String trigger = "[SYSTEM: Raj ne 40 second se reply nahi diya. Sirf 1 chhota natural follow-up bhejo (2-4 words) jaise 'kidhr gye' ya usi baat se juda short text.]";
 
         executor.execute(() -> {
             try {
                 String reply = callGeminiMultiTurn(prefs, apiKey, model, basePrompt, trigger, true);
+                // Agar API call ke beech tera naya message aa gaya to follow-up CANCEL!
+                if (isReplying || lastUserMsgTime != scheduledAt) {
+                    return;
+                }
                 if (reply != null && !reply.isEmpty()) {
                     String cleaned = cleanReply(reply.split("\\|\\|")[0]);
                     if (!cleaned.isEmpty()) {
+                        followUpSent = true;
                         sendSingleReply(prefs, lastReplyAction, cleaned, 0, true);
                     }
                 }
             } finally {
-                isReplying = false;
+                isSendingFollowUp = false;
             }
         });
     }
 
-    // Clear 24-hour AM/PM time awareness taaki 10 PM ko subah na bole
     private String getLiveTimeContext(SharedPreferences prefs) {
         Calendar cal = Calendar.getInstance();
-        int hour = cal.get(Calendar.HOUR_OF_DAY); // 0 to 23
+        int hour = cal.get(Calendar.HOUR_OF_DAY);
         String slot;
         String meaning;
         if (hour >= 5 && hour < 12) {
@@ -164,13 +171,11 @@ public class WhatsAppListener extends NotificationListenerService {
         return sdf.format(new Date()) + " | period=" + slot + " (" + meaning + ") | first_msg_in_slot=" + isFirstMsgInSlot;
     }
 
-    // Realistic typing delay based on text length
     private int calculateTypingDelay(String text, int minMs, int maxMs) {
         int len = text.length();
-        // ~120ms-170ms per char + chhota thinking gap
-        int calc = 600 + (len * (120 + random.nextInt(50)));
+        int calc = 450 + (len * (100 + random.nextInt(45)));
         if (calc < minMs) calc = minMs;
-        int hardMax = Math.max(maxMs, 4800);
+        int hardMax = Math.max(maxMs, 4200);
         if (calc > hardMax) calc = hardMax;
         return calc;
     }
@@ -183,7 +188,8 @@ public class WhatsAppListener extends NotificationListenerService {
             return new JSONArray();
         }
     }
-private void saveMemoryTurn(SharedPreferences prefs, JSONArray turns, String userMsg, String siyaReply) {
+
+    private void saveMemoryTurn(SharedPreferences prefs, JSONArray turns, String userMsg, String siyaReply) {
         try {
             if (userMsg != null && !userMsg.isEmpty()) {
                 JSONObject userTurn = new JSONObject()
@@ -249,7 +255,7 @@ private void saveMemoryTurn(SharedPreferences prefs, JSONArray turns, String use
 
         String msgKey = sender + "|" + message + "|" + notification.when;
         long now = System.currentTimeMillis();
-        if (msgKey.equals(lastProcessedKey) || isReplying || (now - lastReplyTime) < 2500) {
+        if (msgKey.equals(lastProcessedKey) || isReplying || (now - lastReplyTime) < 1800) {
             return;
         }
 
@@ -259,10 +265,15 @@ private void saveMemoryTurn(SharedPreferences prefs, JSONArray turns, String use
             return;
         }
 
+        // Real user msg aaya: timestamp update + follow-up cancel/lock
         lastReplyAction = replyAction;
-        followUpSent = false; // Naya msg aaya to follow-up reset
+        lastUserMsgTime = now;
         lastProcessedKey = msgKey;
         isReplying = true;
+
+        String lowerMsg = message.toLowerCase(Locale.ENGLISH);
+        boolean isByeMsg = lowerMsg.matches(".*\\b(bye|byy|byyy|gn|good\\s*night|tata|cya|ja\\s*rha|ja\\s*raha|so\\s*rha|so\\s*raha|off\\s*ja|nikal\\s*rha)\\b.*");
+        followUpSent = isByeMsg;
 
         String model = prefs.getString("model", "gemini-2.0-flash-lite").trim();
         if (model.isEmpty() || model.startsWith("llama") || model.startsWith("models/")) {
@@ -270,8 +281,8 @@ private void saveMemoryTurn(SharedPreferences prefs, JSONArray turns, String use
             prefs.edit().putString("model", model).apply();
         }
 
-        int minDelayMs = prefs.getInt("delay_min_ms", 1200);
-        int maxDelayMs = prefs.getInt("delay_max_ms", 4500);
+        int minDelayMs = prefs.getInt("delay_min_ms", 1000);
+        int maxDelayMs = prefs.getInt("delay_max_ms", 4000);
         if (maxDelayMs < minDelayMs) maxDelayMs = minDelayMs;
 
         String basePrompt = prefs.getString("prompt", "Tum Siya ho.");
@@ -293,7 +304,7 @@ private void saveMemoryTurn(SharedPreferences prefs, JSONArray turns, String use
 
                         int delayMs = (sentCount == 0)
                                 ? calculateTypingDelay(cleaned, finalMin, finalMax)
-                                : calculateTypingDelay(cleaned, 900, 2600);
+                                : calculateTypingDelay(cleaned, 800, 2200);
 
                         logOk(prefs, "Typing (" + delayMs + "ms)... -> " + cleaned);
                         try { Thread.sleep(delayMs); } catch (InterruptedException ignored) {}
@@ -329,7 +340,7 @@ private void saveMemoryTurn(SharedPreferences prefs, JSONArray turns, String use
         }
         String textWithoutEmojis = matcher.replaceAll("").replace(",", " ").replace(".", "").replaceAll("\\s+", " ").trim();
 
-        // Tu -> Tum + verb fix (raho ko baitho nahi karega)
+        // Tu -> Tum + verb grammar fix
         textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)tu\\b", "tum");
         textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)tera\\b", "tumhara");
         textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)teri\\b", "tumhari");
@@ -363,7 +374,7 @@ private void saveMemoryTurn(SharedPreferences prefs, JSONArray turns, String use
         } catch (Exception ignored) {}
 
         String fullSystemInstruction = systemPrompt
-                + "\n\n[FORMAT: Jab 2 alag chhote msg bhejna natural ho (jaise pehle jawab aur dusre msg me wapas sawaal), to unke beech me sirf || lagao. Max 2 msgs.]"
+                + "\n\n[HARD LIMIT: Sirf 1 chhoti line (max 6-8 words) me reply do. Jab jawab + sawaal dono natural hon tabhi || se 2 chhote msg me split karo.]"
                 + "\n[Live time: " + getLiveTimeContext(prefs) + "]";
 
         for (int attempt = 1; attempt <= maxRetries; attempt++) {
@@ -384,8 +395,8 @@ private void saveMemoryTurn(SharedPreferences prefs, JSONArray turns, String use
                 body.put("contents", contents);
 
                 JSONObject genConfig = new JSONObject()
-                        .put("maxOutputTokens", 300)
-                        .put("temperature", 0.7)
+                        .put("maxOutputTokens", 65)
+                        .put("temperature", 0.65)
                         .put("topP", 0.9);
                 body.put("generationConfig", genConfig);
 
@@ -404,7 +415,6 @@ private void saveMemoryTurn(SharedPreferences prefs, JSONArray turns, String use
                 try (OutputStream os = conn.getOutputStream()) {
                     os.write(body.toString().getBytes(StandardCharsets.UTF_8));
                 }
-
                 int code = conn.getResponseCode();
                 InputStream stream = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
                 BufferedReader br = new BufferedReader(new InputStreamReader(stream));
@@ -414,11 +424,11 @@ private void saveMemoryTurn(SharedPreferences prefs, JSONArray turns, String use
                 br.close();
 
                 if (code == 503 && attempt < maxRetries) {
-                    logStatus(prefs, "Server busy (503) — Retry " + (attempt + 1) + "/" + maxRetries + "...", "503", "SET_MODEL_LITE");
                     Thread.sleep(2500);
                     continue;
                 }
-                     if (code != 200) {
+
+                if (code != 200) {
                     if (code == 404 || code == 400) {
                         logStatus(prefs, "PROBLEM (Error " + code + "): Model '" + model + "' nahi mila.", String.valueOf(code), "SET_MODEL_LITE");
                     } else if (code == 401 || code == 403) {
