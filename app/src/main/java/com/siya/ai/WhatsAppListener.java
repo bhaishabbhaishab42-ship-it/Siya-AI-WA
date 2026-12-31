@@ -26,21 +26,30 @@ import java.util.Locale;
 import java.util.Random;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class WhatsAppListener extends NotificationListenerService {
     private static final String PREFS_NAME = "SiyaPrefs";
     private static final String KEY_MEMORY = "siya_turns_v2";
-    private static final int MAX_MEMORY_TURNS = 120; // 60 user + 60 model messages
+    private static final int MAX_MEMORY_TURNS = 120;
+
+    // Sirf 1 baar follow-up: 25 second baad agar reply na aaye to
+    private static final long FOLLOWUP_DELAY_MS = 25 * 1000L;
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
     private final Random random = new Random();
 
     private String lastProcessedKey = "";
     private String lastSentReply = "";
     private long lastReplyTime = 0;
     private volatile boolean isReplying = false;
+
+    private Notification.Action lastReplyAction = null;
+    private boolean followUpSent = false; // True hote hi dobara follow-up nahi bhejegi
 
     private void logStatus(SharedPreferences prefs, String msg, String errorCode, String suggestedFix) {
         String time = new SimpleDateFormat("HH:mm:ss", Locale.ENGLISH).format(new Date());
@@ -60,6 +69,7 @@ public class WhatsAppListener extends NotificationListenerService {
         super.onListenerConnected();
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         logOk(prefs, "SERVICE CONNECTED & READY");
+        startFollowUpWatcher();
     }
 
     @Override
@@ -72,16 +82,77 @@ public class WhatsAppListener extends NotificationListenerService {
         } catch (Exception ignored) {}
     }
 
-    // Exact 24-hour slot check + first_msg_in_slot taaki baar-baar time na sunaye
+    @Override
+    public void onDestroy() {
+        super.onDestroy();
+        scheduler.shutdownNow();
+        executor.shutdownNow();
+    }
+
+    private void startFollowUpWatcher() {
+        scheduler.scheduleWithFixedDelay(() -> {
+            try {
+                checkAndSendFollowUp();
+            } catch (Exception ignored) {}
+        }, 5, 5, TimeUnit.SECONDS); // Har 5 sec me check karega
+    }
+
+    private void checkAndSendFollowUp() {
+        if (isReplying || lastReplyAction == null || lastReplyTime == 0 || followUpSent) return;
+
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        if (!prefs.getBoolean("enabled", true)) return;
+
+        String apiKey = prefs.getString("apiKey", "").trim();
+        if (apiKey.isEmpty()) return;
+
+        long elapsed = System.currentTimeMillis() - lastReplyTime;
+        if (elapsed < FOLLOWUP_DELAY_MS) return;
+
+        followUpSent = true; // Lock: dubara 'kidhr gye' nahi bhejegi jab tak Raj naya msg na bheje
+        isReplying = true;
+
+        String model = prefs.getString("model", "gemini-2.0-flash-lite").trim();
+        String basePrompt = prefs.getString("prompt", "Tum Siya ho.");
+        String trigger = "[SYSTEM: Raj ne 25 second se reply nahi diya. Ek chhota natural follow-up bhejo jaise 'kidhr gye' ya usi baat se juda ek short msg. Sirf 1 short msg, koi extra explanation nahi.]";
+
+        executor.execute(() -> {
+            try {
+                String reply = callGeminiMultiTurn(prefs, apiKey, model, basePrompt, trigger, true);
+                if (reply != null && !reply.isEmpty()) {
+                    String cleaned = cleanReply(reply.split("\\|\\|")[0]);
+                    if (!cleaned.isEmpty()) {
+                        sendSingleReply(prefs, lastReplyAction, cleaned, 0, true);
+                    }
+                }
+            } finally {
+                isReplying = false;
+            }
+        });
+    }
+
+    // Clear 24-hour AM/PM time awareness taaki 10 PM ko subah na bole
     private String getLiveTimeContext(SharedPreferences prefs) {
         Calendar cal = Calendar.getInstance();
-        int hour = cal.get(Calendar.HOUR_OF_DAY);
+        int hour = cal.get(Calendar.HOUR_OF_DAY); // 0 to 23
         String slot;
-        if (hour >= 5 && hour < 12) slot = "subah";
-        else if (hour >= 12 && hour < 16) slot = "dopahar";
-        else if (hour >= 16 && hour < 20) slot = "sham";
-        else if (hour >= 20 && hour < 24) slot = "raat";
-        else slot = "late night";
+        String meaning;
+        if (hour >= 5 && hour < 12) {
+            slot = "subah (MORNING)";
+            meaning = "abhi morning hai";
+        } else if (hour >= 12 && hour < 17) {
+            slot = "dopahar (AFTERNOON)";
+            meaning = "abhi afternoon hai";
+        } else if (hour >= 17 && hour < 20) {
+            slot = "sham (EVENING)";
+            meaning = "abhi evening hai";
+        } else if (hour >= 20 && hour < 24) {
+            slot = "raat (NIGHT)";
+            meaning = "abhi RAAT hai, subah nahi";
+        } else {
+            slot = "late night (ADHI RAAT)";
+            meaning = "abhi ADHI RAAT hai, subah nahi";
+        }
 
         String lastSlot = prefs.getString("last_time_slot", "");
         boolean isFirstMsgInSlot = !slot.equals(lastSlot);
@@ -90,7 +161,18 @@ public class WhatsAppListener extends NotificationListenerService {
         }
 
         SimpleDateFormat sdf = new SimpleDateFormat("EEEE dd MMM yyyy hh:mm a", Locale.ENGLISH);
-        return sdf.format(new Date()) + " | slot=" + slot + " | first_msg_in_slot=" + isFirstMsgInSlot;
+        return sdf.format(new Date()) + " | period=" + slot + " (" + meaning + ") | first_msg_in_slot=" + isFirstMsgInSlot;
+    }
+
+    // Realistic typing delay based on text length
+    private int calculateTypingDelay(String text, int minMs, int maxMs) {
+        int len = text.length();
+        // ~120ms-170ms per char + chhota thinking gap
+        int calc = 600 + (len * (120 + random.nextInt(50)));
+        if (calc < minMs) calc = minMs;
+        int hardMax = Math.max(maxMs, 4800);
+        if (calc > hardMax) calc = hardMax;
+        return calc;
     }
 
     private JSONArray loadMemoryTurns(SharedPreferences prefs) {
@@ -101,17 +183,17 @@ public class WhatsAppListener extends NotificationListenerService {
             return new JSONArray();
         }
     }
-
-    private void saveMemoryTurn(SharedPreferences prefs, JSONArray turns, String userMsg, String siyaReply) {
+private void saveMemoryTurn(SharedPreferences prefs, JSONArray turns, String userMsg, String siyaReply) {
         try {
-            JSONObject userTurn = new JSONObject()
-                    .put("role", "user")
-                    .put("parts", new JSONArray().put(new JSONObject().put("text", userMsg)));
+            if (userMsg != null && !userMsg.isEmpty()) {
+                JSONObject userTurn = new JSONObject()
+                        .put("role", "user")
+                        .put("parts", new JSONArray().put(new JSONObject().put("text", userMsg)));
+                turns.put(userTurn);
+            }
             JSONObject modelTurn = new JSONObject()
                     .put("role", "model")
                     .put("parts", new JSONArray().put(new JSONObject().put("text", siyaReply)));
-
-            turns.put(userTurn);
             turns.put(modelTurn);
 
             while (turns.length() > MAX_MEMORY_TURNS) {
@@ -120,6 +202,7 @@ public class WhatsAppListener extends NotificationListenerService {
             prefs.edit().putString(KEY_MEMORY, turns.toString()).apply();
         } catch (Exception ignored) {}
     }
+
     @Override
     public void onNotificationPosted(StatusBarNotification sbn) {
         String pkg = sbn.getPackageName();
@@ -160,15 +243,13 @@ public class WhatsAppListener extends NotificationListenerService {
 
         String sender = extras.getString(Notification.EXTRA_TITLE, "User");
 
-        // Self-loop ignore
         if (!lastSentReply.isEmpty() && message.equalsIgnoreCase(lastSentReply)) {
             return;
         }
 
-        // Strict 1 msg = 1 reply
         String msgKey = sender + "|" + message + "|" + notification.when;
         long now = System.currentTimeMillis();
-        if (msgKey.equals(lastProcessedKey) || isReplying || (now - lastReplyTime) < 3000) {
+        if (msgKey.equals(lastProcessedKey) || isReplying || (now - lastReplyTime) < 2500) {
             return;
         }
 
@@ -178,6 +259,8 @@ public class WhatsAppListener extends NotificationListenerService {
             return;
         }
 
+        lastReplyAction = replyAction;
+        followUpSent = false; // Naya msg aaya to follow-up reset
         lastProcessedKey = msgKey;
         isReplying = true;
 
@@ -187,8 +270,8 @@ public class WhatsAppListener extends NotificationListenerService {
             prefs.edit().putString("model", model).apply();
         }
 
-        int minDelayMs = prefs.getInt("delay_min_ms", 2000);
-        int maxDelayMs = prefs.getInt("delay_max_ms", 5000);
+        int minDelayMs = prefs.getInt("delay_min_ms", 1200);
+        int maxDelayMs = prefs.getInt("delay_max_ms", 4500);
         if (maxDelayMs < minDelayMs) maxDelayMs = minDelayMs;
 
         String basePrompt = prefs.getString("prompt", "Tum Siya ho.");
@@ -200,16 +283,23 @@ public class WhatsAppListener extends NotificationListenerService {
 
         executor.execute(() -> {
             try {
-                String reply = callGeminiMultiTurn(prefs, apiKey, finalModel, basePrompt, message);
+                String reply = callGeminiMultiTurn(prefs, apiKey, finalModel, basePrompt, message, false);
                 if (reply != null && !reply.isEmpty()) {
-                    reply = cleanReply(reply);
+                    String[] parts = reply.split("\\|\\|");
+                    int sentCount = 0;
+                    for (int i = 0; i < parts.length && sentCount < 2; i++) {
+                        String cleaned = cleanReply(parts[i]);
+                        if (cleaned.isEmpty()) continue;
 
-                    int delayMs = finalMin + (finalMax > finalMin ? random.nextInt(finalMax - finalMin + 1) : 0);
-                    if (delayMs > 0) {
-                        logOk(prefs, "Typing (" + delayMs + "ms)... -> " + reply);
+                        int delayMs = (sentCount == 0)
+                                ? calculateTypingDelay(cleaned, finalMin, finalMax)
+                                : calculateTypingDelay(cleaned, 900, 2600);
+
+                        logOk(prefs, "Typing (" + delayMs + "ms)... -> " + cleaned);
                         try { Thread.sleep(delayMs); } catch (InterruptedException ignored) {}
+                        sendSingleReply(prefs, replyAction, cleaned, delayMs, false);
+                        sentCount++;
                     }
-                    sendReply(prefs, replyAction, reply, delayMs);
                 }
             } finally {
                 isReplying = false;
@@ -227,7 +317,6 @@ public class WhatsAppListener extends NotificationListenerService {
         return null;
     }
 
-    // Comma (,), Full stop (.) auto-delete + Emoji END me + Tu -> Tum filter
     private String cleanReply(String raw) {
         String text = raw.trim().replaceAll("\\n+", " ");
         text = text.replaceFirst("^(?i)(siya|reply|me|assistant)\\s*:\\s*", "").trim();
@@ -240,19 +329,26 @@ public class WhatsAppListener extends NotificationListenerService {
         }
         String textWithoutEmojis = matcher.replaceAll("").replace(",", " ").replace(".", "").replaceAll("\\s+", " ").trim();
 
-        // Tu -> Tum auto-filter
+        // Tu -> Tum + verb fix (raho ko baitho nahi karega)
         textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)tu\\b", "tum");
         textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)tera\\b", "tumhara");
         textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)teri\\b", "tumhari");
         textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)tujhe\\b", "tumhe");
         textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)tujhse\\b", "tumse");
+        textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)tum\\s+chup\\s+kar\\b", "tum chup raho");
+        textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)chup\\s+chap\\s+baitho\\b", "chup chap raho");
+        textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)tum\\s+kar\\b", "tum karo");
+        textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)tum\\s+ja\\b", "tum jao");
+        textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)tum\\s+bol\\b", "tum bolo");
+        textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)tum\\s+bata\\b", "tum batao");
+        textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)tum\\s+sun\\b", "tum suno");
 
         if (textWithoutEmojis.isEmpty()) return String.join("", emojis);
         if (emojis.isEmpty()) return textWithoutEmojis;
         return textWithoutEmojis + " " + String.join("", emojis);
     }
 
-    private String callGeminiMultiTurn(SharedPreferences prefs, String apiKey, String model, String systemPrompt, String userMsg) {
+    private String callGeminiMultiTurn(SharedPreferences prefs, String apiKey, String model, String systemPrompt, String userMsg, boolean isFollowUp) {
         int maxRetries = 3;
         JSONArray turns = loadMemoryTurns(prefs);
 
@@ -266,7 +362,9 @@ public class WhatsAppListener extends NotificationListenerService {
                     .put("parts", new JSONArray().put(new JSONObject().put("text", userMsg))));
         } catch (Exception ignored) {}
 
-        String fullSystemInstruction = systemPrompt + "\n\n[Live time: " + getLiveTimeContext(prefs) + "]";
+        String fullSystemInstruction = systemPrompt
+                + "\n\n[FORMAT: Jab 2 alag chhote msg bhejna natural ho (jaise pehle jawab aur dusre msg me wapas sawaal), to unke beech me sirf || lagao. Max 2 msgs.]"
+                + "\n[Live time: " + getLiveTimeContext(prefs) + "]";
 
         for (int attempt = 1; attempt <= maxRetries; attempt++) {
             try {
@@ -291,7 +389,6 @@ public class WhatsAppListener extends NotificationListenerService {
                         .put("topP", 0.9);
                 body.put("generationConfig", genConfig);
 
-                // Relaxed safetySettings taaki teasing/bold banter faltu block na ho
                 JSONArray safety = new JSONArray();
                 String[] cats = {
                         "HARM_CATEGORY_HARASSMENT",
@@ -321,8 +418,7 @@ public class WhatsAppListener extends NotificationListenerService {
                     Thread.sleep(2500);
                     continue;
                 }
-
-                if (code != 200) {
+                     if (code != 200) {
                     if (code == 404 || code == 400) {
                         logStatus(prefs, "PROBLEM (Error " + code + "): Model '" + model + "' nahi mila.", String.valueOf(code), "SET_MODEL_LITE");
                     } else if (code == 401 || code == 403) {
@@ -344,7 +440,7 @@ public class WhatsAppListener extends NotificationListenerService {
                         .getString("text")
                         .trim();
 
-                saveMemoryTurn(prefs, turns, userMsg, replyText);
+                saveMemoryTurn(prefs, turns, isFollowUp ? null : userMsg, replyText.replace("||", " "));
                 return replyText;
             } catch (Exception e) {
                 if (attempt < maxRetries) {
@@ -357,7 +453,8 @@ public class WhatsAppListener extends NotificationListenerService {
         }
         return null;
     }
-    private void sendReply(SharedPreferences prefs, Notification.Action action, String replyText, int delayMs) {
+
+    private void sendSingleReply(SharedPreferences prefs, Notification.Action action, String replyText, int delayMs, boolean isFollowUp) {
         try {
             Intent intent = new Intent();
             Bundle bundle = new Bundle();
@@ -369,7 +466,7 @@ public class WhatsAppListener extends NotificationListenerService {
 
             lastSentReply = replyText.trim();
             lastReplyTime = System.currentTimeMillis();
-            logOk(prefs, "SENT (" + delayMs + "ms): " + replyText);
+            logOk(prefs, (isFollowUp ? "FOLLOW-UP SENT: " : "SENT (" + delayMs + "ms): ") + replyText);
         } catch (Exception e) {
             logStatus(prefs, "PROBLEM: Send error (" + e.getMessage() + ")", "SEND_ERR", "OPEN_NOTIF_SETTINGS");
         }
