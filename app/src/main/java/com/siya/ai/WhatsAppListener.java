@@ -117,7 +117,7 @@ public class WhatsAppListener extends NotificationListenerService {
 
         String model = prefs.getString("model", "gemini-2.0-flash-lite").trim();
         String basePrompt = prefs.getString("prompt", "Tum Siya ho.");
-        String trigger = "[SYSTEM: Raj ne 40 second se reply nahi diya. Sirf 1 chhota natural follow-up bhejo (2-4 words) jaise 'kidhr gye' ya usi baat se juda short text.]";
+        String trigger = "[SYSTEM: Raj ne 40 second se reply nahi diya. Sirf 1 sweet, chhota follow-up bhejo (2-4 words) jaise 'kidhr gye' ya 'kya kr rhe ho'.]";
 
         executor.execute(() -> {
             try {
@@ -138,7 +138,7 @@ public class WhatsAppListener extends NotificationListenerService {
         });
     }
 
-    // Complete Din/Raat + Slot + First-Message awareness
+    // Exact time + strict no-goodnight-in-evening rule
     private String getLiveTimeContext(SharedPreferences prefs, String gapInfo) {
         Calendar cal = Calendar.getInstance();
         int hour = cal.get(Calendar.HOUR_OF_DAY); // 0 to 23
@@ -147,19 +147,19 @@ public class WhatsAppListener extends NotificationListenerService {
 
         if (hour >= 5 && hour < 12) {
             slot = "MORNING";
-            detail = "abhi SUBAH (din) hai — pehle msg pe 'good mrng' wish karo";
+            detail = "abhi SUBAH (din) hai — pehle msg pe 'good mrng' wish karo, good night nahi";
         } else if (hour >= 12 && hour < 17) {
             slot = "AFTERNOON";
-            detail = "abhi DOPAHAR (din) hai — agar Raj 'sone ja raha hu' bole to ise DIN KI NEEND (nap) samjho, RAAT nahi";
+            detail = "abhi DOPAHAR (din) hai — good night bilkul mat bolna; sone ki baat ho to din ki nap samjho";
         } else if (hour >= 17 && hour < 20) {
             slot = "EVENING";
-            detail = "abhi SHAM hai — pehle msg pe evening vibe/wish do";
+            detail = "abhi SHAM (evening) hai — GOOD NIGHT ya 'sone ja rahi hu' BILKUL MAT BOLNA; chai/reels/music/din kaisa gaya pe baat karo";
         } else if (hour >= 20 && hour < 24) {
             slot = "NIGHT";
-            detail = "abhi RAAT hai — subah nahi";
+            detail = "abhi RAAT hai — normal chat karo, jab tak Raj khud bye/gn na bole tab tak sone mat jana";
         } else {
             slot = "LATE_NIGHT";
-            detail = "abhi ADHI RAAT hai — subah nahi";
+            detail = "abhi ADHI RAAT hai — chill aur cozy vibe me baat karo";
         }
 
         String today = new SimpleDateFormat("yyyy-MM-dd", Locale.ENGLISH).format(new Date());
@@ -179,24 +179,18 @@ public class WhatsAppListener extends NotificationListenerService {
         }
         return ctx;
     }
-
-    // Track karta hai ki Raj ne kitni der baad reply diya
+        // Sweet/neutral reply gap (zero taunt/attitude hints)
     private String buildReplyGapInfo(SharedPreferences prefs, long now) {
         long lastBotReplyMs = prefs.getLong("last_siya_sent_ms", 0);
         if (lastBotReplyMs == 0) return "";
 
         long diffSec = (now - lastBotReplyMs) / 1000L;
         if (diffSec < 120) {
-            return "reply_gap=instant (abhi turant reply aaya)";
+            return "reply_gap=instant";
         } else if (diffSec < 600) {
-            long mins = diffSec / 60L;
-            return "reply_gap=" + mins + " min (thoda late reply aaya)";
-        } else if (diffSec < 3600) {
-            long mins = diffSec / 60L;
-            return "reply_gap=" + mins + " min (kaafi der baad reply aaya — exact time mat bolo, bas natural react karo jaise 'ab yaad aayi' ya mood ke hisab se)";
+            return "reply_gap=" + (diffSec / 60L) + "m (normal, sweet raho)";
         } else {
-            long hrs = diffSec / 3600L;
-            return "reply_gap=" + hrs + " hr+ (bohot der baad reply aaya — exact time mat bolo, natural react karo)";
+            return "reply_gap=late (taunt bilkul mat maaro, bas warmly baat continue karo jaise 'hey busy the kya?' ya seedha topic pe jawab do)";
         }
     }
 
@@ -237,7 +231,8 @@ public class WhatsAppListener extends NotificationListenerService {
             prefs.edit().putString(KEY_MEMORY, turns.toString()).apply();
         } catch (Exception ignored) {}
     }
-  @Override
+
+    @Override
     public void onNotificationPosted(StatusBarNotification sbn) {
         String pkg = sbn.getPackageName();
         boolean isWhatsApp = "com.whatsapp".equals(pkg);
@@ -369,7 +364,7 @@ public class WhatsAppListener extends NotificationListenerService {
         }
         String textWithoutEmojis = matcher.replaceAll("").replace(",", " ").replace(".", "").replaceAll("\\s+", " ").trim();
 
-        // Safe Tu -> Tum + verb fix (no "chup chap" injection)
+        // Safe Tu -> Tum + verb fix
         textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)tu\\b", "tum");
         textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)tera\\b", "tumhara");
         textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)teri\\b", "tumhari");
@@ -401,7 +396,7 @@ public class WhatsAppListener extends NotificationListenerService {
         } catch (Exception ignored) {}
 
         String fullSystemInstruction = systemPrompt
-                + "\n\n[HARD LIMIT: Sirf 3-4 words (max 5) per msg. Zaroorat ho to || se 2nd msg bhejo.]"
+                + "\n\n[RULES: Sweet aur short (3-5 words max per msg). Zaroorat ho to || se 2nd msg bhejo. Sone/good night khudse mat bolo jab tak Raj bye/gn na bole.]"
                 + "\n[" + getLiveTimeContext(prefs, gapInfo) + "]";
 
         for (int attempt = 1; attempt <= maxRetries; attempt++) {
@@ -422,8 +417,8 @@ public class WhatsAppListener extends NotificationListenerService {
                 body.put("contents", contents);
 
                 JSONObject genConfig = new JSONObject()
-                        .put("maxOutputTokens", 40)
-                        .put("temperature", 0.7)
+                        .put("maxOutputTokens", 45)
+                        .put("temperature", 0.72)
                         .put("topP", 0.9);
                 body.put("generationConfig", genConfig);
 
@@ -435,14 +430,15 @@ public class WhatsAppListener extends NotificationListenerService {
                         "HARM_CATEGORY_DANGEROUS_CONTENT"
                 };
                 for (String c : cats) {
-                    safety.put(new JSONObject().put("category", c).put("threshold", "BLOCK_ONLY_HIGH"));
+                    safety.put(new JSONObject().put("category", c).put("threshold", "BLOCK_NONE"));
                 }
                 body.put("safetySettings", safety);
 
                 try (OutputStream os = conn.getOutputStream()) {
                     os.write(body.toString().getBytes(StandardCharsets.UTF_8));
                 }
-int code = conn.getResponseCode();
+
+                int code = conn.getResponseCode();
                 InputStream stream = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
                 BufferedReader br = new BufferedReader(new InputStreamReader(stream));
                 StringBuilder sb = new StringBuilder();
@@ -454,7 +450,6 @@ int code = conn.getResponseCode();
                     Thread.sleep(2500);
                     continue;
                 }
-
                 if (code != 200) {
                     if (code == 404 || code == 400) {
                         logStatus(prefs, "PROBLEM (Error " + code + "): Model '" + model + "' nahi mila.", String.valueOf(code), "SET_MODEL_LITE");
