@@ -23,36 +23,57 @@ import java.util.Calendar;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class WhatsAppListener extends NotificationListenerService {
     private static final String PREFS_NAME = "SiyaPrefs";
-    private static final String KEY_MEMORY = "siya_turns_v2";
-    private static final int MAX_MEMORY_TURNS = 100;
+    private static final String KEY_STATE_PREFIX = "siya_state_";
+    private static final String KEY_MEM_PREFIX = "siya_mem_";
+    private static final String KEY_RECENT_PREFIX = "siya_recent_";
+    private static final String KEY_MOOD_PREFIX = "siya_mood_";
+    private static final String KEY_EMOTION_PREFIX = "siya_emotion_";
 
-    // 40-second one-time follow-up
-    private static final long FOLLOWUP_DELAY_MS = 40 * 1000L;
+    private static final int MAX_MEMORY_TURNS = 80;
+    private static final long DEBOUNCE_MS = 3200L;          // Wait for multi-part messages
+    private static final long MAX_BUFFER_WAIT_MS = 9000L;   // Max wait before forcing process
+    private static final long FOLLOWUP_DELAY_MS = 40000L;   // 40-sec smart follow-up
 
-    private final ExecutorService executor = Executors.newSingleThreadExecutor();
-    private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+    // PART 13: Explicit 9-State Conversation Machine
+    public enum ConvState {
+        IDLE, RECEIVING, WAITING, UNDERSTANDING, GENERATING, PENDING, PAUSED, RESUMED, ENDED
+    }
+
+    // Per-sender isolated session (PART 19 & PART 22)
+    private static class ChatSession {
+        String sender;
+        ConvState state = ConvState.IDLE;
+        final List<String> pendingBuffer = new ArrayList<>();
+        long bufferFirstMsgTime = 0;
+        long lastUserMsgTime = 0;
+        long lastBotReplyTime = 0;
+        String lastProcessedKey = "";
+        String lastSentReply = "";
+        boolean followUpSent = false;
+        boolean isGenerating = false;
+        Notification.Action lastReplyAction = null;
+        ScheduledFuture<?> debounceFuture = null;
+        int currentVersion = 0; // Cancels outdated replies if new msg arrives mid-generation
+        ChatSession(String sender) { this.sender = sender; }
+    }
+
+    private final Map<String, ChatSession> sessions = new ConcurrentHashMap<>();
+    private final ExecutorService executor = Executors.newCachedThreadPool();
+    private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(2);
     private final Random random = new Random();
-
-    private String lastProcessedKey = "";
-    private String lastSentReply = "";
-    private long lastReplyTime = 0;
-    private volatile long lastUserMsgTime = 0;
-
-    private volatile boolean isReplying = false;
-    private volatile boolean isSendingFollowUp = false;
-    private volatile boolean followUpSent = false;
-
-    private Notification.Action lastReplyAction = null;
 
     private void logStatus(SharedPreferences prefs, String msg, String errorCode, String suggestedFix) {
         String time = new SimpleDateFormat("HH:mm:ss", Locale.ENGLISH).format(new Date());
@@ -60,7 +81,7 @@ public class WhatsAppListener extends NotificationListenerService {
                 .putString("last_log", "[" + time + "] " + msg)
                 .putString("last_error_code", errorCode == null ? "" : errorCode)
                 .putString("suggested_fix", suggestedFix == null ? "" : suggestedFix)
-                .commit();
+                .apply();
     }
 
     private void logOk(SharedPreferences prefs, String msg) {
@@ -71,15 +92,13 @@ public class WhatsAppListener extends NotificationListenerService {
     public void onListenerConnected() {
         super.onListenerConnected();
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-        logOk(prefs, "SERVICE CONNECTED & READY");
+        logOk(prefs, "SIYA ENGINE v2 CONNECTED (9-State + Buffer + Emotion)");
         startFollowUpWatcher();
     }
 
     @Override
     public void onListenerDisconnected() {
         super.onListenerDisconnected();
-        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-        logStatus(prefs, "Service disconnected — reconnecting...", "DISCONNECTED", "REBIND_SERVICE");
         try {
             requestRebind(new ComponentName(this, WhatsAppListener.class));
         } catch (Exception ignored) {}
@@ -92,264 +111,278 @@ public class WhatsAppListener extends NotificationListenerService {
         executor.shutdownNow();
     }
 
+    private ChatSession getSession(SharedPreferences prefs, String sender) {
+        return sessions.computeIfAbsent(sender, s -> {
+            ChatSession cs = new ChatSession(s);
+            String savedState = prefs.getString(KEY_STATE_PREFIX + s, ConvState.IDLE.name());
+            try { cs.state = ConvState.valueOf(savedState); } catch (Exception ignored) {}
+            cs.lastBotReplyTime = prefs.getLong("last_bot_time_" + s, 0);
+            cs.lastUserMsgTime = prefs.getLong("last_user_time_" + s, 0);
+            return cs;
+        });
+    }
+
+    private void setState(SharedPreferences prefs, ChatSession cs, ConvState newState) {
+        if (cs.state != newState) {
+            cs.state = newState;
+            prefs.edit().putString(KEY_STATE_PREFIX + cs.sender, newState.name()).apply();
+        }
+    }
+
+    // PART 06: Smart Self-Initiated Follow-Up Watcher
     private void startFollowUpWatcher() {
         scheduler.scheduleWithFixedDelay(() -> {
             try {
-                checkAndSendFollowUp();
+                SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+                if (!prefs.getBoolean("enabled", true)) return;
+                String apiKey = prefs.getString("apiKey", "").trim();
+                if (apiKey.isEmpty()) return;
+
+                // Quiet hours check (PART 05 & 23: 1 AM to 6 AM no auto follow-up)
+                int hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
+                if (hour >= 1 && hour < 6) return;
+
+                long now = System.currentTimeMillis();
+                for (ChatSession cs : sessions.values()) {
+                    if (cs.followUpSent || cs.isGenerating || cs.lastReplyAction == null) continue;
+                    if (cs.state == ConvState.ENDED || cs.state == ConvState.PAUSED || cs.state == ConvState.WAITING) continue;
+                    if (cs.lastBotReplyTime == 0 || (now - cs.lastBotReplyTime) < FOLLOWUP_DELAY_MS) continue;
+
+                    final int versionSnapshot = cs.currentVersion;
+                    cs.followUpSent = true;
+                    cs.isGenerating = true;
+                    setState(prefs, cs, ConvState.GENERATING);
+
+                    executor.execute(() -> {
+                        try {
+                            String model = prefs.getString("model", "gemini-2.0-flash-lite").trim();
+                            String basePrompt = prefs.getString("prompt", "Tum Siya ho.");
+                            String trigger = "[SYSTEM: User ne 40 sec se reply nahi diya. Context dekh kar sirf 1 short, natural follow-up bhejo (2-4 words) jaise 'kidhr gye' ya 'kya kr rhe'.]";
+                            String reply = callGemini(prefs, cs, apiKey, model, basePrompt, trigger, true, "gap=40s_followup");
+
+                            // Cancel if user sent a new message while generating (PART 04)
+                            if (cs.currentVersion != versionSnapshot || cs.state == ConvState.WAITING) return;
+
+                            if (reply != null && !reply.isEmpty()) {
+                                String cleaned = cleanReply(reply.split("\\|\\|")[0]);
+                                if (!cleaned.isEmpty()) {
+                                    sendSingleReply(prefs, cs, cs.lastReplyAction, cleaned, 0, true);
+                                }
+                            }
+                        } finally {
+                            cs.isGenerating = false;
+                            if (cs.state == ConvState.GENERATING) setState(prefs, cs, ConvState.IDLE);
+                        }
+                    });
+                }
             } catch (Exception ignored) {}
         }, 5, 5, TimeUnit.SECONDS);
     }
+       @Override
+    public void onNotificationPosted(StatusBarNotification sbn) {
+        String pkg = sbn.getPackageName();
+        if (!"com.whatsapp".equals(pkg) && !"com.whatsapp.w4b".equals(pkg)) return;
 
-    private void checkAndSendFollowUp() {
-        if (isReplying || isSendingFollowUp || lastReplyAction == null || lastReplyTime == 0 || followUpSent) return;
+        Notification notification = sbn.getNotification();
+        if (notification == null || (notification.flags & Notification.FLAG_GROUP_SUMMARY) != 0) return;
 
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         if (!prefs.getBoolean("enabled", true)) return;
 
-        String apiKey = prefs.getString("apiKey", "").trim();
-        if (apiKey.isEmpty()) return;
-
-        long elapsed = System.currentTimeMillis() - lastReplyTime;
-        if (elapsed < FOLLOWUP_DELAY_MS) return;
-
-        final long scheduledAt = lastUserMsgTime;
-        isSendingFollowUp = true;
-
-        String model = prefs.getString("model", "gemini-2.0-flash-lite").trim();
-        String basePrompt = prefs.getString("prompt", "Tum Siya ho.");
-        String trigger = "[SYSTEM: Raj ne 40 second se reply nahi diya. Sirf 1 sweet, chhota follow-up bhejo (2-4 words) jaise 'kidhr gye' ya 'kya kr rhe ho'.]";
-
-        executor.execute(() -> {
-            try {
-                String reply = callGeminiMultiTurn(prefs, apiKey, model, basePrompt, trigger, true, "");
-                if (isReplying || lastUserMsgTime != scheduledAt) {
-                    return; // Beech me msg aa gaya to follow-up cancel
-                }
-                if (reply != null && !reply.isEmpty()) {
-                    String cleaned = cleanReply(reply.split("\\|\\|")[0]);
-                    if (!cleaned.isEmpty()) {
-                        followUpSent = true;
-                        sendSingleReply(prefs, lastReplyAction, cleaned, 0, true);
-                    }
-                }
-            } finally {
-                isSendingFollowUp = false;
-            }
-        });
-    }
-
-    // Exact time + strict no-goodnight-in-evening rule
-    private String getLiveTimeContext(SharedPreferences prefs, String gapInfo) {
-        Calendar cal = Calendar.getInstance();
-        int hour = cal.get(Calendar.HOUR_OF_DAY); // 0 to 23
-        String slot;
-        String detail;
-
-        if (hour >= 5 && hour < 12) {
-            slot = "MORNING";
-            detail = "abhi SUBAH (din) hai — pehle msg pe 'good mrng' wish karo, good night nahi";
-        } else if (hour >= 12 && hour < 17) {
-            slot = "AFTERNOON";
-            detail = "abhi DOPAHAR (din) hai — good night bilkul mat bolna; sone ki baat ho to din ki nap samjho";
-        } else if (hour >= 17 && hour < 20) {
-            slot = "EVENING";
-            detail = "abhi SHAM (evening) hai — GOOD NIGHT ya 'sone ja rahi hu' BILKUL MAT BOLNA; chai/reels/music/din kaisa gaya pe baat karo";
-        } else if (hour >= 20 && hour < 24) {
-            slot = "NIGHT";
-            detail = "abhi RAAT hai — normal chat karo, jab tak Raj khud bye/gn na bole tab tak sone mat jana";
-        } else {
-            slot = "LATE_NIGHT";
-            detail = "abhi ADHI RAAT hai — chill aur cozy vibe me baat karo";
-        }
-
-        String today = new SimpleDateFormat("yyyy-MM-dd", Locale.ENGLISH).format(new Date());
-        String slotKey = today + "_" + slot;
-        String lastSlotKey = prefs.getString("last_time_slot_key", "");
-        boolean isFirstMsgInSlot = !slotKey.equals(lastSlotKey);
-        if (isFirstMsgInSlot) {
-            prefs.edit().putString("last_time_slot_key", slotKey).apply();
-        }
-
-        SimpleDateFormat sdf = new SimpleDateFormat("EEEE hh:mm a", Locale.ENGLISH);
-        String ctx = "Current time: " + sdf.format(new Date())
-                + " | slot=" + slot + " (" + detail + ")"
-                + " | first_msg_in_slot=" + isFirstMsgInSlot;
-        if (gapInfo != null && !gapInfo.isEmpty()) {
-            ctx += " | " + gapInfo;
-        }
-        return ctx;
-    }
-        // Sweet/neutral reply gap (zero taunt/attitude hints)
-    private String buildReplyGapInfo(SharedPreferences prefs, long now) {
-        long lastBotReplyMs = prefs.getLong("last_siya_sent_ms", 0);
-        if (lastBotReplyMs == 0) return "";
-
-        long diffSec = (now - lastBotReplyMs) / 1000L;
-        if (diffSec < 120) {
-            return "reply_gap=instant";
-        } else if (diffSec < 600) {
-            return "reply_gap=" + (diffSec / 60L) + "m (normal, sweet raho)";
-        } else {
-            return "reply_gap=late (taunt bilkul mat maaro, bas warmly baat continue karo jaise 'hey busy the kya?' ya seedha topic pe jawab do)";
-        }
-    }
-
-    private int calculateTypingDelay(String text, int minMs, int maxMs) {
-        int len = text.length();
-        int calc = 450 + (len * (100 + random.nextInt(45)));
-        if (calc < minMs) calc = minMs;
-        int hardMax = Math.max(maxMs, 4000);
-        if (calc > hardMax) calc = hardMax;
-        return calc;
-    }
-
-    private JSONArray loadMemoryTurns(SharedPreferences prefs) {
-        String raw = prefs.getString(KEY_MEMORY, "[]");
-        try {
-            return new JSONArray(raw);
-        } catch (Exception e) {
-            return new JSONArray();
-        }
-    }
-
-    private void saveMemoryTurn(SharedPreferences prefs, JSONArray turns, String userMsg, String siyaReply) {
-        try {
-            if (userMsg != null && !userMsg.isEmpty()) {
-                JSONObject userTurn = new JSONObject()
-                        .put("role", "user")
-                        .put("parts", new JSONArray().put(new JSONObject().put("text", userMsg)));
-                turns.put(userTurn);
-            }
-            JSONObject modelTurn = new JSONObject()
-                    .put("role", "model")
-                    .put("parts", new JSONArray().put(new JSONObject().put("text", siyaReply)));
-            turns.put(modelTurn);
-
-            while (turns.length() > MAX_MEMORY_TURNS) {
-                turns.remove(0);
-            }
-            prefs.edit().putString(KEY_MEMORY, turns.toString()).apply();
-        } catch (Exception ignored) {}
-    }
-
-    @Override
-    public void onNotificationPosted(StatusBarNotification sbn) {
-        String pkg = sbn.getPackageName();
-        boolean isWhatsApp = "com.whatsapp".equals(pkg);
-        boolean isBusiness = "com.whatsapp.w4b".equals(pkg);
-        if (!isWhatsApp && !isBusiness) return;
-
-        Notification notification = sbn.getNotification();
-        if (notification == null) return;
-        if ((notification.flags & Notification.FLAG_GROUP_SUMMARY) != 0) return;
-
-        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-        if (!prefs.getBoolean("enabled", true)) {
-            logStatus(prefs, "Auto-Reply OFF hai.", "OFF", "ENABLE_BOT");
-            return;
-        }
-
         int userHash = sbn.getUser() != null ? sbn.getUser().hashCode() : 0;
         boolean isClone = userHash != 0;
-
+        boolean isBusiness = "com.whatsapp.w4b".equals(pkg);
         if (isBusiness && !prefs.getBoolean("wa_business", false)) return;
-        if (isWhatsApp && isClone && !prefs.getBoolean("wa_clone", true)) return;
-        if (isWhatsApp && !isClone && !prefs.getBoolean("wa_normal", false)) return;
+        if (!isBusiness && isClone && !prefs.getBoolean("wa_clone", true)) return;
+        if (!isBusiness && !isClone && !prefs.getBoolean("wa_normal", false)) return;
 
         String apiKey = prefs.getString("apiKey", "").trim();
         if (apiKey.isEmpty()) {
-            logStatus(prefs, "PROBLEM: API Key khali hai.", "NO_KEY", "OPEN_API_HELP");
+            logStatus(prefs, "API Key missing.", "NO_KEY", "OPEN_API_HELP");
             return;
         }
 
         Bundle extras = notification.extras;
         if (extras == null) return;
 
+        // Group chat check (PART 19)
+        boolean isGroup = extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION, false);
+        if (isGroup && !prefs.getBoolean("reply_groups", false)) return;
+
         CharSequence textObj = extras.getCharSequence(Notification.EXTRA_TEXT);
         if (textObj == null) return;
         String message = textObj.toString().trim();
         if (message.isEmpty()) return;
 
-        String sender = extras.getString(Notification.EXTRA_TITLE, "User");
+        String sender = extras.getString(Notification.EXTRA_TITLE, "Unknown");
+        if (sender.isEmpty()) sender = "Unknown";
 
-        if (!lastSentReply.isEmpty() && message.equalsIgnoreCase(lastSentReply)) {
-            return;
-        }
+        ChatSession cs = getSession(prefs, sender);
 
+        // Ignore self-loop & duplicate notifications (PART 19 & 22)
+        if (!cs.lastSentReply.isEmpty() && message.equalsIgnoreCase(cs.lastSentReply)) return;
         String msgKey = sender + "|" + message + "|" + notification.when;
-        long now = System.currentTimeMillis();
-        if (msgKey.equals(lastProcessedKey) || isReplying || (now - lastReplyTime) < 1800) {
-            return;
-        }
+        if (msgKey.equals(cs.lastProcessedKey)) return;
 
         Notification.Action replyAction = findReplyAction(notification);
-        if (replyAction == null) {
-            logStatus(prefs, "PROBLEM: '" + sender + "' ka Reply button nahi mila.", "NO_REPLY_BTN", "OPEN_NOTIF_SETTINGS");
-            return;
+        if (replyAction == null) return;
+
+        long now = System.currentTimeMillis();
+        cs.lastProcessedKey = msgKey;
+        cs.lastReplyAction = replyAction;
+        cs.currentVersion++; // Invalidates any in-flight outdated reply (PART 04)
+
+        // Check conversation resume vs new
+        if (cs.state == ConvState.PAUSED || cs.state == ConvState.ENDED) {
+            setState(prefs, cs, ConvState.RESUMED);
+        } else {
+            setState(prefs, cs, ConvState.RECEIVING);
         }
 
-        String gapInfo = buildReplyGapInfo(prefs, now);
+        // Check bye/end intent to lock follow-up (PART 06 & 12)
+        String lower = message.toLowerCase(Locale.ENGLISH);
+        boolean isBye = lower.matches(".*\\b(bye|byy|byyy|gn|good\\s*night|tata|cya|ja\\s*rha|ja\\s*raha|so\\s*rha|so\\s*raha|nikal\\s*rha)\\b.*");
+        cs.followUpSent = isBye;
 
-        lastReplyAction = replyAction;
-        lastUserMsgTime = now;
-        lastProcessedKey = msgKey;
-        isReplying = true;
+        // PART 04: Message Buffering & Debounce Queue
+        synchronized (cs.pendingBuffer) {
+            if (cs.pendingBuffer.isEmpty()) cs.bufferFirstMsgTime = now;
+            cs.pendingBuffer.add(message);
+            cs.lastUserMsgTime = now;
+            prefs.edit().putLong("last_user_time_" + sender, now).apply();
 
-        String lowerMsg = message.toLowerCase(Locale.ENGLISH);
-        boolean isByeMsg = lowerMsg.matches(".*\\b(bye|byy|byyy|gn|good\\s*night|tata|cya|ja\\s*rha|ja\\s*raha|so\\s*rha|so\\s*raha|off\\s*ja|nikal\\s*rha)\\b.*");
-        followUpSent = isByeMsg;
+            if (cs.debounceFuture != null && !cs.debounceFuture.isDone()) {
+                cs.debounceFuture.cancel(false);
+            }
 
+            long waited = now - cs.bufferFirstMsgTime;
+            long delay = (waited >= MAX_BUFFER_WAIT_MS) ? 400L : DEBOUNCE_MS;
+            if (isIncompleteMessage(message) && waited < MAX_BUFFER_WAIT_MS) {
+                delay = Math.min(DEBOUNCE_MS + 1800L, MAX_BUFFER_WAIT_MS - waited);
+            }
+
+            setState(prefs, cs, ConvState.WAITING);
+            final int scheduledVersion = cs.currentVersion;
+            final boolean isEndMsg = isBye;
+
+            cs.debounceFuture = scheduler.schedule(() -> {
+                processBufferedMessages(prefs, cs, apiKey, scheduledVersion, isEndMsg);
+            }, delay, TimeUnit.MILLISECONDS);
+        }
+        logOk(prefs, "Buffered (" + sender + "): " + message + " [Total: " + cs.pendingBuffer.size() + "]");
+    }
+
+    private boolean isIncompleteMessage(String msg) {
+        String m = msg.toLowerCase(Locale.ENGLISH).trim();
+        return m.matches(".*\\b(sun|sunn|ek\\s+baat|bataun|batau|actually|vaise|waise|wese|toh|aur|fir|phir|matlab|mtlb)$")
+                || m.length() <= 3;
+    }
+
+    private void processBufferedMessages(SharedPreferences prefs, ChatSession cs, String apiKey, int scheduledVersion, boolean isEndMsg) {
+        String combinedMsg;
+        synchronized (cs.pendingBuffer) {
+            if (cs.pendingBuffer.isEmpty()) return;
+            combinedMsg = String.join(" | ", cs.pendingBuffer);
+            cs.pendingBuffer.clear();
+        }
+
+        if (cs.currentVersion != scheduledVersion) return;
+
+        cs.isGenerating = true;
+        setState(prefs, cs, ConvState.UNDERSTANDING);
+
+        String gapInfo = buildReplyGapInfo(cs, System.currentTimeMillis());
         String model = prefs.getString("model", "gemini-2.0-flash-lite").trim();
         if (model.isEmpty() || model.startsWith("llama") || model.startsWith("models/")) {
             model = "gemini-2.0-flash-lite";
-            prefs.edit().putString("model", model).apply();
         }
-
-        int minDelayMs = prefs.getInt("delay_min_ms", 1000);
-        int maxDelayMs = prefs.getInt("delay_max_ms", 3800);
-        if (maxDelayMs < minDelayMs) maxDelayMs = minDelayMs;
-
         String basePrompt = prefs.getString("prompt", "Tum Siya ho.");
-        String finalModel = model;
-        int finalMin = minDelayMs;
-        int finalMax = maxDelayMs;
-
-        logOk(prefs, "Msg (" + sender + "): " + message + " -> Calling " + finalModel + "...");
+        int minDelay = prefs.getInt("delay_min_ms", 900);
+        int maxDelay = prefs.getInt("delay_max_ms", 3800);
 
         executor.execute(() -> {
             try {
-                String reply = callGeminiMultiTurn(prefs, apiKey, finalModel, basePrompt, message, false, gapInfo);
-                if (reply != null && !reply.isEmpty()) {
-                    String[] parts = reply.split("\\|\\|");
+                setState(prefs, cs, ConvState.GENERATING);
+                String rawReply = callGemini(prefs, cs, apiKey, model, basePrompt, combinedMsg, false, gapInfo);
+
+                // Re-validate latest message before sending (PART 04 & 18)
+                if (cs.currentVersion != scheduledVersion) {
+                    logOk(prefs, "Reply cancelled — new msg arrived (" + cs.sender + ")");
+                    return;
+                }
+
+                if (rawReply != null && !rawReply.isEmpty()) {
+                    // Check for [NO_REPLY] decision (PART 09 & 14)
+                    if (rawReply.trim().equalsIgnoreCase("[NO_REPLY]")) {
+                        setState(prefs, cs, isEndMsg ? ConvState.ENDED : ConvState.PAUSED);
+                        return;
+                    }
+
+                    setState(prefs, cs, ConvState.PENDING);
+                    String[] parts = rawReply.split("\\|\\|");
                     int sentCount = 0;
                     for (int i = 0; i < parts.length && sentCount < 2; i++) {
                         String cleaned = cleanReply(parts[i]);
                         if (cleaned.isEmpty()) continue;
 
                         int delayMs = (sentCount == 0)
-                                ? calculateTypingDelay(cleaned, finalMin, finalMax)
-                                : calculateTypingDelay(cleaned, 800, 2000);
+                                ? calculateTypingDelay(cleaned, minDelay, maxDelay)
+                                : calculateTypingDelay(cleaned, 850, 2100);
 
-                        logOk(prefs, "Typing (" + delayMs + "ms)... -> " + cleaned);
                         try { Thread.sleep(delayMs); } catch (InterruptedException ignored) {}
-                        sendSingleReply(prefs, replyAction, cleaned, delayMs, false);
+                        if (cs.currentVersion != scheduledVersion) return;
+
+                        sendSingleReply(prefs, cs, cs.lastReplyAction, cleaned, delayMs, false);
                         sentCount++;
                     }
+                    setState(prefs, cs, isEndMsg ? ConvState.ENDED : ConvState.IDLE);
+                } else {
+                    setState(prefs, cs, ConvState.PAUSED);
                 }
             } finally {
-                isReplying = false;
+                cs.isGenerating = false;
             }
         });
     }
-
     private Notification.Action findReplyAction(Notification notification) {
         if (notification.actions == null) return null;
         for (Notification.Action action : notification.actions) {
-            if (action.getRemoteInputs() != null && action.getRemoteInputs().length > 0) {
-                return action;
-            }
+            if (action.getRemoteInputs() != null && action.getRemoteInputs().length > 0) return action;
         }
         return null;
+    }
+
+    // PART 05: Full Time-Gap Intelligence
+    private String buildReplyGapInfo(ChatSession cs, long now) {
+        if (cs.lastBotReplyTime == 0) return "gap=first_contact";
+        long diffMin = (now - cs.lastBotReplyTime) / 60000L;
+        if (diffMin < 1) return "gap=few_seconds (continue naturally)";
+        if (diffMin <= 5) return "gap=" + diffMin + "m (normal continuation)";
+        if (diffMin <= 30) return "gap=" + diffMin + "m (check context, may have paused)";
+        if (diffMin <= 60) return "gap=" + diffMin + "m (acknowledge naturally if relevant)";
+        if (diffMin <= 180) return "gap=" + (diffMin / 60) + "h (conversation resumed)";
+        if (diffMin <= 720) return "gap=" + (diffMin / 60) + "h (fresh or resumed based on topic)";
+        return "gap=1day+ (new conversation unless old topic explicitly resumed)";
+    }
+
+    private String getLiveTimeContext(SharedPreferences prefs) {
+        Calendar cal = Calendar.getInstance();
+        int hour = cal.get(Calendar.HOUR_OF_DAY);
+        String slot;
+        if (hour >= 5 && hour < 12) slot = "MORNING (subah)";
+        else if (hour >= 12 && hour < 17) slot = "AFTERNOON (dopahar)";
+        else if (hour >= 17 && hour < 20) slot = "EVENING (sham - NEVER say good night)";
+        else if (hour >= 20 && hour < 24) slot = "NIGHT (raat)";
+        else slot = "LATE_NIGHT (adhi raat)";
+
+        SimpleDateFormat sdf = new SimpleDateFormat("EEEE dd MMM yyyy hh:mm a", Locale.ENGLISH);
+        return "Time=" + sdf.format(new Date()) + " | Slot=" + slot;
+    }
+
+    private int calculateTypingDelay(String text, int minMs, int maxMs) {
+        int calc = 500 + (text.length() * (95 + random.nextInt(40)));
+        if (calc < minMs) calc = minMs;
+        return Math.min(calc, Math.max(maxMs, 4200));
     }
 
     private String cleanReply(String raw) {
@@ -362,47 +395,71 @@ public class WhatsAppListener extends NotificationListenerService {
         while (matcher.find()) {
             if (emojis.size() < 2) emojis.add(matcher.group());
         }
-        String textWithoutEmojis = matcher.replaceAll("").replace(",", " ").replace(".", "").replaceAll("\\s+", " ").trim();
+        String cleanText = matcher.replaceAll("").replace(",", " ").replace(".", "").replaceAll("\\s+", " ").trim();
 
-        // Safe Tu -> Tum + verb fix
-        textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)tu\\b", "tum");
-        textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)tera\\b", "tumhara");
-        textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)teri\\b", "tumhari");
-        textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)tujhe\\b", "tumhe");
-        textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)tujhse\\b", "tumse");
-        textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)tum\\s+kar\\b", "tum karo");
-        textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)tum\\s+ja\\b", "tum jao");
-        textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)tum\\s+bol\\b", "tum bolo");
-        textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)tum\\s+bata\\b", "tum batao");
-        textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)tum\\s+sun\\b", "tum suno");
+        // Safe Tu -> Tum grammar polish
+        cleanText = cleanText.replaceAll("\\b(?i)tu\\b", "tum")
+                .replaceAll("\\b(?i)tera\\b", "tumhara")
+                .replaceAll("\\b(?i)teri\\b", "tumhari")
+                .replaceAll("\\b(?i)tujhe\\b", "tumhe")
+                .replaceAll("\\b(?i)tujhse\\b", "tumse");
 
-        if (textWithoutEmojis.isEmpty()) return String.join("", emojis);
-        if (emojis.isEmpty()) return textWithoutEmojis;
-        return textWithoutEmojis + " " + String.join("", emojis);
+        if (cleanText.isEmpty()) return String.join("", emojis);
+        if (emojis.isEmpty()) return cleanText;
+        return cleanText + " " + String.join("", emojis);
     }
 
-    private String callGeminiMultiTurn(SharedPreferences prefs, String apiKey, String model, String systemPrompt, String userMsg, boolean isFollowUp, String gapInfo) {
-        int maxRetries = 3;
-        JSONArray turns = loadMemoryTurns(prefs);
+    // PART 07 & 14: Per-Sender Memory + Anti-Repetition Tracker
+    private JSONArray loadMemory(SharedPreferences prefs, String sender) {
+        try { return new JSONArray(prefs.getString(KEY_MEM_PREFIX + sender, "[]")); }
+        catch (Exception e) { return new JSONArray(); }
+    }
 
+    private void saveMemory(SharedPreferences prefs, String sender, JSONArray turns, String userMsg, String botReply) {
+        try {
+            if (userMsg != null && !userMsg.isEmpty()) {
+                turns.put(new JSONObject().put("role", "user")
+                        .put("parts", new JSONArray().put(new JSONObject().put("text", userMsg))));
+            }
+            turns.put(new JSONObject().put("role", "model")
+                    .put("parts", new JSONArray().put(new JSONObject().put("text", botReply))));
+            while (turns.length() > MAX_MEMORY_TURNS) turns.remove(0);
+            prefs.edit().putString(KEY_MEM_PREFIX + sender, turns.toString()).apply();
+
+            // Save last 5 replies for anti-repetition
+            JSONArray recent = new JSONArray(prefs.getString(KEY_RECENT_PREFIX + sender, "[]"));
+            recent.put(botReply);
+            while (recent.length() > 5) recent.remove(0);
+            prefs.edit().putString(KEY_RECENT_PREFIX + sender, recent.toString()).apply();
+        } catch (Exception ignored) {}
+    }
+
+    private String callGemini(SharedPreferences prefs, ChatSession cs, String apiKey, String model, String basePrompt, String userMsg, boolean isFollowUp, String gapInfo) {
+        JSONArray turns = loadMemory(prefs, cs.sender);
         JSONArray contents = new JSONArray();
         try {
-            for (int i = 0; i < turns.length(); i++) {
-                contents.put(turns.getJSONObject(i));
-            }
-            contents.put(new JSONObject()
-                    .put("role", "user")
+            for (int i = 0; i < turns.length(); i++) contents.put(turns.getJSONObject(i));
+            contents.put(new JSONObject().put("role", "user")
                     .put("parts", new JSONArray().put(new JSONObject().put("text", userMsg))));
         } catch (Exception ignored) {}
 
-        String fullSystemInstruction = systemPrompt
-                + "\n\n[RULES: Sweet aur short (3-5 words max per msg). Zaroorat ho to || se 2nd msg bhejo. Sone/good night khudse mat bolo jab tak Raj bye/gn na bole.]"
-                + "\n[" + getLiveTimeContext(prefs, gapInfo) + "]";
+        String currentMood = prefs.getString(KEY_MOOD_PREFIX + cs.sender, "chill_friendly");
+        String currentEmotion = prefs.getString(KEY_EMOTION_PREFIX + cs.sender, "neutral");
+        String recentReplies = prefs.getString(KEY_RECENT_PREFIX + cs.sender, "[]");
 
+        String sysInstruction = basePrompt
+                + "\n\n[CORE ENGINE STATE]"
+                + "\n- " + getLiveTimeContext(prefs) + " | " + gapInfo
+                + "\n- Current Mood (long-term): " + currentMood + " | Last Emotion (short-term): " + currentEmotion
+                + "\n- Recent replies (DO NOT repeat same phrases/emojis): " + recentReplies
+                + "\n- Multi-msg: Use || only when 2 short natural bubbles fit best. Max 2 bubbles."
+                + "\n- If no reply is needed (e.g., conversation naturally closed), output exactly [NO_REPLY]."
+                + "\n- Understand sarcasm, Hinglish typos, indirect hints, and incomplete/multi-part messages (separated by |).";
+
+        int maxRetries = 3;
         for (int attempt = 1; attempt <= maxRetries; attempt++) {
             try {
-                String urlStr = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent";
-                URL url = new URL(urlStr);
+                URL url = new URL("https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent");
                 HttpURLConnection conn = (HttpURLConnection) url.openConnection();
                 conn.setRequestMethod("POST");
                 conn.setRequestProperty("Content-Type", "application/json");
@@ -413,21 +470,17 @@ public class WhatsAppListener extends NotificationListenerService {
 
                 JSONObject body = new JSONObject();
                 body.put("system_instruction", new JSONObject()
-                        .put("parts", new JSONArray().put(new JSONObject().put("text", fullSystemInstruction))));
+                        .put("parts", new JSONArray().put(new JSONObject().put("text", sysInstruction))));
                 body.put("contents", contents);
-
-                JSONObject genConfig = new JSONObject()
-                        .put("maxOutputTokens", 45)
+                body.put("generationConfig", new JSONObject()
+                        .put("maxOutputTokens", 60)
                         .put("temperature", 0.72)
-                        .put("topP", 0.9);
-                body.put("generationConfig", genConfig);
+                        .put("topP", 0.9));
 
                 JSONArray safety = new JSONArray();
                 String[] cats = {
-                        "HARM_CATEGORY_HARASSMENT",
-                        "HARM_CATEGORY_HATE_SPEECH",
-                        "HARM_CATEGORY_SEXUALLY_EXPLICIT",
-                        "HARM_CATEGORY_DANGEROUS_CONTENT"
+                        "HARM_CATEGORY_HARASSMENT", "HARM_CATEGORY_HATE_SPEECH",
+                        "HARM_CATEGORY_SEXUALLY_EXPLICIT", "HARM_CATEGORY_DANGEROUS_CONTENT"
                 };
                 for (String c : cats) {
                     safety.put(new JSONObject().put("category", c).put("threshold", "BLOCK_NONE"));
@@ -447,46 +500,36 @@ public class WhatsAppListener extends NotificationListenerService {
                 br.close();
 
                 if (code == 503 && attempt < maxRetries) {
-                    Thread.sleep(2500);
+                    Thread.sleep(2000);
                     continue;
                 }
                 if (code != 200) {
-                    if (code == 404 || code == 400) {
-                        logStatus(prefs, "PROBLEM (Error " + code + "): Model '" + model + "' nahi mila.", String.valueOf(code), "SET_MODEL_LITE");
-                    } else if (code == 401 || code == 403) {
-                        logStatus(prefs, "PROBLEM (Error " + code + "): API Key invalid hai.", String.valueOf(code), "OPEN_API_HELP");
-                    } else if (code == 429) {
-                        logStatus(prefs, "PROBLEM (Error 429): Free limit hit.", "429", "SET_MODEL_FLASH");
-                    } else {
-                        logStatus(prefs, "PROBLEM (Error " + code + "): " + (sb.length() > 90 ? sb.substring(0, 90) : sb.toString()), String.valueOf(code), "SET_MODEL_LITE");
-                    }
+                    logStatus(prefs, "API Error " + code + " (" + model + ")", String.valueOf(code), "SET_MODEL_LITE");
                     return null;
                 }
 
                 JSONObject resp = new JSONObject(sb.toString());
                 String replyText = resp.getJSONArray("candidates")
-                        .getJSONObject(0)
-                        .getJSONObject("content")
-                        .getJSONArray("parts")
-                        .getJSONObject(0)
-                        .getString("text")
-                        .trim();
+                        .getJSONObject(0).getJSONObject("content")
+                        .getJSONArray("parts").getJSONObject(0)
+                        .getString("text").trim();
 
-                saveMemoryTurn(prefs, turns, isFollowUp ? null : userMsg, replyText.replace("||", " "));
+                if (!replyText.equalsIgnoreCase("[NO_REPLY]")) {
+                    saveMemory(prefs, cs.sender, turns, isFollowUp ? null : userMsg, replyText.replace("||", " "));
+                }
                 return replyText;
             } catch (Exception e) {
                 if (attempt < maxRetries) {
-                    try { Thread.sleep(2500); } catch (InterruptedException ignored) {}
+                    try { Thread.sleep(2000); } catch (InterruptedException ignored) {}
                     continue;
                 }
-                logStatus(prefs, "PROBLEM: Network error (" + e.getMessage() + ")", "NET", "REBIND_SERVICE");
+                logStatus(prefs, "Network Error: " + e.getMessage(), "NET", "REBIND_SERVICE");
                 return null;
             }
         }
         return null;
     }
-
-    private void sendSingleReply(SharedPreferences prefs, Notification.Action action, String replyText, int delayMs, boolean isFollowUp) {
+    private void sendSingleReply(SharedPreferences prefs, ChatSession cs, Notification.Action action, String replyText, int delayMs, boolean isFollowUp) {
         try {
             Intent intent = new Intent();
             Bundle bundle = new Bundle();
@@ -497,12 +540,12 @@ public class WhatsAppListener extends NotificationListenerService {
             action.actionIntent.send(this, 0, intent);
 
             long now = System.currentTimeMillis();
-            lastSentReply = replyText.trim();
-            lastReplyTime = now;
-            prefs.edit().putLong("last_siya_sent_ms", now).apply();
-            logOk(prefs, (isFollowUp ? "FOLLOW-UP SENT: " : "SENT (" + delayMs + "ms): ") + replyText);
+            cs.lastSentReply = replyText.trim();
+            cs.lastBotReplyTime = now;
+            prefs.edit().putLong("last_bot_time_" + cs.sender, now).apply();
+            logOk(prefs, (isFollowUp ? "FOLLOW-UP" : "SENT (" + delayMs + "ms)") + " -> " + cs.sender + ": " + replyText);
         } catch (Exception e) {
-            logStatus(prefs, "PROBLEM: Send error (" + e.getMessage() + ")", "SEND_ERR", "OPEN_NOTIF_SETTINGS");
+            logStatus(prefs, "Send Error: " + e.getMessage(), "SEND_ERR", "OPEN_NOTIF_SETTINGS");
         }
     }
 }
