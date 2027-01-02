@@ -30,22 +30,11 @@ import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/**
- * Upgraded WhatsAppListener with:
- * - 900-turn persistent conversation memory
- * - Integration with SiyaBrainState (Full Timetable + 30-Emotion Dual Engine)
- * - Structured JSON NLU & Pre-Send Validation Gate (no blind auto-sending)
- * - Outdated reply cancellation & Duplicate suppression
- * - Smart 40-second follow-up respecting Quiet Hours, Busy Hours & Bye-Lock
- * - Strict 3-5 words per message (max 2 via ||) — ZERO paragraphs
- * - Safe tu -> tum + verb grammar fixes
- */
 public class WhatsAppListener extends NotificationListenerService {
     private static final String PREFS_NAME = "SiyaPrefs";
     private static final String KEY_MEMORY = "siya_turns_v3_900";
-    private static final int MAX_MEMORY_TURNS = 900; // 450 user + 450 Siya turns
+    private static final int MAX_MEMORY_TURNS = 900;
 
-    // 40-second one-time follow-up (only when Schedule allows follow-ups)
     private static final long FOLLOWUP_DELAY_MS = 40 * 1000L;
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
@@ -102,9 +91,6 @@ public class WhatsAppListener extends NotificationListenerService {
         executor.shutdownNow();
     }
 
-    // =========================================================================
-    // SMART FOLLOW-UP WATCHER (Respects Quiet Hours, College, Study & Bye-Lock)
-    // =========================================================================
     private void startFollowUpWatcher() {
         scheduler.scheduleWithFixedDelay(() -> {
             try {
@@ -119,10 +105,8 @@ public class WhatsAppListener extends NotificationListenerService {
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         if (!prefs.getBoolean("enabled", true)) return;
 
-        // Check Fictional Routine availability before sending any follow-up
         SiyaBrainState.RoutineStatus routine = SiyaBrainState.getCurrentRoutineStatus(prefs);
         if (!routine.allowFollowUp) {
-            // Quiet hours / College / Study time — do NOT spam follow-ups
             return;
         }
 
@@ -142,7 +126,6 @@ public class WhatsAppListener extends NotificationListenerService {
         executor.execute(() -> {
             try {
                 BrainResponse br = callGeminiBrain(prefs, apiKey, model, basePrompt, trigger, true, "", routine);
-                // Cancel if a real user message arrived during processing
                 if (isReplying || lastUserMsgTime != scheduledAt) {
                     return;
                 }
@@ -158,9 +141,7 @@ public class WhatsAppListener extends NotificationListenerService {
             }
         });
     }
-       // =========================================================================
-    // MEMORY MANAGEMENT (900 TURNS)
-    // =========================================================================
+
     private JSONArray loadMemoryTurns(SharedPreferences prefs) {
         String raw = prefs.getString(KEY_MEMORY, "[]");
         try {
@@ -189,11 +170,7 @@ public class WhatsAppListener extends NotificationListenerService {
             prefs.edit().putString(KEY_MEMORY, turns.toString()).apply();
         } catch (Exception ignored) {}
     }
-
-    // =========================================================================
-    // REPLY GAP TRACKER (Natural, Zero Taunt)
-    // =========================================================================
-    private String buildReplyGapInfo(SharedPreferences prefs, long now) {
+private String buildReplyGapInfo(SharedPreferences prefs, long now) {
         long lastBotReplyMs = prefs.getLong("last_siya_sent_ms", 0);
         if (lastBotReplyMs == 0) return "reply_gap=first_contact";
 
@@ -218,9 +195,6 @@ public class WhatsAppListener extends NotificationListenerService {
         return calc;
     }
 
-    // =========================================================================
-    // NOTIFICATION LISTENER ENTRY POINT
-    // =========================================================================
     @Override
     public void onNotificationPosted(StatusBarNotification sbn) {
         String pkg = sbn.getPackageName();
@@ -261,7 +235,6 @@ public class WhatsAppListener extends NotificationListenerService {
 
         String sender = extras.getString(Notification.EXTRA_TITLE, "User");
 
-        // Self-loop ignore
         if (!lastSentReply.isEmpty() && message.equalsIgnoreCase(lastSentReply)) {
             return;
         }
@@ -278,7 +251,6 @@ public class WhatsAppListener extends NotificationListenerService {
             return;
         }
 
-        // Mark latest message timestamp immediately so any older in-flight reply is cancelled
         final long currentMsgToken = now;
         lastReplyAction = replyAction;
         lastUserMsgTime = currentMsgToken;
@@ -313,7 +285,6 @@ public class WhatsAppListener extends NotificationListenerService {
             try {
                 BrainResponse br = callGeminiBrain(prefs, apiKey, finalModel, basePrompt, message, false, gapInfo, routine);
 
-                // Validation Gate 1: Did a newer notification arrive while Gemini was thinking?
                 if (lastUserMsgTime != currentMsgToken) {
                     logOk(prefs, "CANCELLED outdated reply (new msg arrived)");
                     return;
@@ -321,13 +292,11 @@ public class WhatsAppListener extends NotificationListenerService {
 
                 if (br == null) return;
 
-                // Validation Gate 2: Should we wait / stay silent (e.g., incomplete message)?
                 if (!br.shouldReply) {
                     logOk(prefs, "SKIPPED SEND (reason: " + br.validationNote + ")");
                     return;
                 }
 
-                // Update Emotional Engine state (Mood + Immediate Emotion + Mixed)
                 SiyaBrainState.updateEmotionState(
                         prefs,
                         br.immediateEmotion,
@@ -339,18 +308,15 @@ public class WhatsAppListener extends NotificationListenerService {
                         msgKey
                 );
 
-                // Split into max 2 short messages (never a paragraph)
                 String[] parts = br.replyText.split("\\|\\|");
                 int sentCount = 0;
                 for (int i = 0; i < parts.length && sentCount < 2; i++) {
                     String cleaned = cleanReply(parts[i]);
 
-                    // Validation Gate 3: Final Pre-Send Check
                     if (!isValidForSend(cleaned, false)) {
                         continue;
                     }
 
-                    // Check again right before sending in case new msg arrived during typing sleep
                     if (lastUserMsgTime != currentMsgToken) {
                         logOk(prefs, "CANCELLED send during typing (new msg arrived)");
                         return;
@@ -374,21 +340,17 @@ public class WhatsAppListener extends NotificationListenerService {
             }
         });
     }
-      // =========================================================================
-    // PRE-SEND VALIDATION GATE
-    // =========================================================================
+
     private boolean isValidForSend(String text, boolean isFollowUp) {
         if (text == null) return false;
         String trimmed = text.trim();
         if (trimmed.isEmpty()) return false;
 
-        // Duplicate suppression
         String norm = trimmed.toLowerCase(Locale.ENGLISH).replaceAll("\\s+", " ");
         if (norm.equals(lastSentReplyNormalized)) {
             return false;
         }
 
-        // Prevent giant paragraph leaks (hard safety cap)
         String[] words = trimmed.split("\\s+");
         if (words.length > 10) {
             return false;
@@ -397,15 +359,11 @@ public class WhatsAppListener extends NotificationListenerService {
         return true;
     }
 
-    // =========================================================================
-    // CLEAN REPLY & STRICT TU -> TUM + GRAMMAR FIX
-    // =========================================================================
     private String cleanReply(String raw) {
         if (raw == null) return "";
         String text = raw.trim().replaceAll("[\\r\\n]+", " ");
         text = text.replaceFirst("^(?i)(siya|reply|me|assistant)\\s*:\\s*", "").trim();
 
-        // Extract max 1-2 emojis safely
         Pattern emojiPattern = Pattern.compile("[\\x{1F600}-\\x{1F64F}\\x{1F300}-\\x{1F5FF}\\x{1F680}-\\x{1F6FF}\\x{1F700}-\\x{1F77F}\\x{1F780}-\\x{1F7FF}\\x{1F800}-\\x{1F8FF}\\x{1F900}-\\x{1F9FF}\\x{1FA00}-\\x{1FA6F}\\x{1FA70}-\\x{1FAFF}\\x{2600}-\\x{26FF}\\x{2700}-\\x{27BF}]");
         Matcher matcher = emojiPattern.matcher(text);
         List<String> emojis = new ArrayList<>();
@@ -418,9 +376,7 @@ public class WhatsAppListener extends NotificationListenerService {
                 .replace("\"", "")
                 .replaceAll("\\s+", " ")
                 .trim();
-
-        // Strict Tu -> Tum + verb harmony fix
-        textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)tu\\b", "tum");
+textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)tu\\b", "tum");
         textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)tera\\b", "tumhara");
         textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)teri\\b", "tumhari");
         textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)tujhe\\b", "tumhe");
@@ -433,7 +389,6 @@ public class WhatsAppListener extends NotificationListenerService {
         textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)tum\\s+aa\\b", "tum aao");
         textWithoutEmojis = textWithoutEmojis.replaceAll("\\b(?i)tum\\s+dekh\\b", "tum dekho");
 
-        // Enforce concise 5-word max per bubble if model ever drifts slightly
         String[] words = textWithoutEmojis.split("\\s+");
         if (words.length > 7) {
             StringBuilder sb = new StringBuilder();
@@ -449,9 +404,6 @@ public class WhatsAppListener extends NotificationListenerService {
         return textWithoutEmojis + " " + String.join("", emojis);
     }
 
-    // =========================================================================
-    // STRUCTURED BRAIN RESPONSE MODEL
-    // =========================================================================
     private static class BrainResponse {
         boolean shouldReply = true;
         String replyText = "";
@@ -464,9 +416,6 @@ public class WhatsAppListener extends NotificationListenerService {
         String moodReason = "";
     }
 
-    // =========================================================================
-    // GEMINI API CALL (900-TURN MEMORY + JSON NLU & VALIDATION OUTPUT)
-    // =========================================================================
     private BrainResponse callGeminiBrain(
             SharedPreferences prefs,
             String apiKey,
@@ -536,7 +485,7 @@ public class WhatsAppListener extends NotificationListenerService {
                 body.put("contents", contents);
 
                 JSONObject genConfig = new JSONObject()
-                        .put("maxOutputTokens", 180) // Room for JSON metadata + short 3-5 word reply
+                        .put("maxOutputTokens", 180)
                         .put("temperature", 0.72)
                         .put("topP", 0.9)
                         .put("responseMimeType", "application/json");
@@ -585,7 +534,6 @@ public class WhatsAppListener extends NotificationListenerService {
                         .getString("text")
                         .trim();
 
-                // Strip accidental markdown fences if any
                 rawText = rawText.replaceAll("^```json\\s*", "").replaceAll("^```\\s*", "").replaceAll("\\s*```$", "").trim();
 
                 BrainResponse brObj = new BrainResponse();
@@ -601,7 +549,6 @@ public class WhatsAppListener extends NotificationListenerService {
                     brObj.moodReason = j.optString("mood_reason", "");
                     brObj.replyText = j.optString("reply", "").trim();
                 } catch (Exception jsonErr) {
-                    // Fallback if JSON ever breaks slightly
                     brObj.shouldReply = true;
                     brObj.replyText = rawText;
                 }
@@ -622,6 +569,17 @@ public class WhatsAppListener extends NotificationListenerService {
         }
         return null;
     }
+
+    private Notification.Action findReplyAction(Notification notification) {
+        if (notification.actions == null) return null;
+        for (Notification.Action action : notification.actions) {
+            if (action.getRemoteInputs() != null && action.getRemoteInputs().length > 0) {
+                return action;
+            }
+        }
+        return null;
+    }
+
     private void sendSingleReply(SharedPreferences prefs, Notification.Action action, String replyText, int delayMs, boolean isFollowUp) {
         try {
             Intent intent = new Intent();
